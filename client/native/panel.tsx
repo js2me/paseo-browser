@@ -86,7 +86,7 @@ export function NativeBrowserPanel({
       setConnectionError("Reload the plugin to reconnect its native browser service.");
       return;
     }
-    return service.attachPanel({ serverId, workspaceId }, host.current, remembered.url, (snapshot) => {
+    return service.attachPanel({ serverId, workspaceId }, host, remembered.url, (snapshot) => {
       if (snapshot.remote) setRemote(true);
       setState(snapshot.state);
       setConnectionError(snapshot.error);

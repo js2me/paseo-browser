@@ -16,6 +16,7 @@ vi.mock("../workspace/web", () => ({
 }));
 import { NativeDesktopService } from "./desktop-service";
 
+const panel = { current: { getBoundingClientRect: () => ({ width: 800, height: 600 }) } };
 const scope = { serverId: "host", workspaceId: "workspace" };
 const paseo = { hosts: { list: async () => ({ self: { serverId: scope.serverId } }) } } as any;
 
@@ -26,7 +27,7 @@ it("mirrors an already hosted workspace without creating a local guest", async (
   const rpc = vi.fn(async () => ({ workspaceIds: ["workspace"], requestedWorkspaceIds: [] }));
   const service = new NativeDesktopService({ paseo, rpc: rpc as any });
   const listener = vi.fn();
-  const detach = service.attachPanel(scope, {}, "https://example.test/", listener);
+  const detach = service.attachPanel(scope, panel, "https://example.test/", listener);
   await vi.advanceTimersByTimeAsync(0);
   expect(guests).toHaveLength(0);
   expect(listener).toHaveBeenCalledWith({ remote: true, state: null, controller: null, error: null });
@@ -39,7 +40,7 @@ it("hands a rejected desktop panel off to the mirror without publishing its loca
   const rpc = vi.fn(async () => ({ accepted: false, controller: null, streaming: false, commands: [] }));
   const service = new NativeDesktopService({ paseo, rpc: rpc as any });
   const listener = vi.fn();
-  const detach = service.attach(scope, {}, "about:blank", listener);
+  const detach = service.attach(scope, panel, "about:blank", listener);
   await vi.advanceTimersByTimeAsync(0);
   expect(listener).toHaveBeenLastCalledWith({ remote: true, state: null, controller: null, error: null });
   expect(guests[0].dispose).toHaveBeenCalledTimes(1);
@@ -47,6 +48,36 @@ it("hands a rejected desktop panel off to the mirror without publishing its loca
   detach();
   await vi.advanceTimersByTimeAsync(1000);
   expect(rpc).toHaveBeenCalledTimes(1);
+  service.dispose();
+});
+
+it("presents the same guest in the visible panel across retained chat switches", async () => {
+  vi.useFakeTimers();
+  const rpc = vi.fn(async () => ({ accepted: true, controller: null, streaming: false, commands: [] }));
+  const service = new NativeDesktopService({ paseo, rpc: rpc as any });
+  let firstVisible = true;
+  const first = { current: { getBoundingClientRect: () => ({ width: firstVisible ? 800 : 0, height: 600 }) } };
+  const second = { current: {
+    getBoundingClientRect: () => ({ width: 800, height: 600 }),
+    checkVisibility: () => !firstVisible,
+  } };
+  service.attach(scope, first, "about:blank", () => {});
+  const detachSecond = service.attach(scope, second, "about:blank", () => {});
+  const guest = guests[0];
+  expect(guest.present).toHaveBeenLastCalledWith(first.current);
+
+  firstVisible = false;
+  await vi.advanceTimersByTimeAsync(150);
+  expect(guest.present).toHaveBeenLastCalledWith(second.current);
+
+  firstVisible = true;
+  detachSecond();
+  expect(guest.present).toHaveBeenLastCalledWith(first.current);
+  const replacement = { getBoundingClientRect: () => ({ width: 900, height: 600 }) };
+  first.current = replacement;
+  await vi.advanceTimersByTimeAsync(150);
+  expect(guest.present).toHaveBeenLastCalledWith(replacement);
+  expect(guests).toHaveLength(1);
   service.dispose();
 });
 
@@ -59,7 +90,7 @@ it("opens DevTools on the selected tab without requiring exclusive control", asy
     return { accepted: true, controller, streaming: false, commands: next };
   }) as any });
   expect(() => service.openDevTools("workspace")).toThrow("not ready");
-  service.attach(scope, {}, "about:blank", () => {});
+  service.attach(scope, panel, "about:blank", () => {});
   await vi.advanceTimersByTimeAsync(0);
   service.openDevTools("workspace");
   expect(guests[0].openDevTools).toHaveBeenCalledTimes(1);
@@ -104,7 +135,7 @@ it.each([true, false])("keeps commands and heartbeats running while capture stal
     return { accepted: true, controller: null, streaming: true, commands: next };
   });
   const service = new NativeDesktopService({ paseo, rpc: rpc as any });
-  service.attach(scope, {}, "about:blank", () => {});
+  service.attach(scope, panel, "about:blank", () => {});
   const guest = guests[0];
   guest.state = () => ({ browserId: "guest-0", cdp });
   guest.capture = vi.fn(() => new Promise(() => {}));

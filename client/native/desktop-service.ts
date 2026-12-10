@@ -23,16 +23,38 @@ type Snapshot = {
   remote: boolean;
 };
 type Listener = (snapshot: Snapshot) => void;
+type PanelRef = { readonly current: unknown };
 const REMOTE_SNAPSHOT: Snapshot = { state: null, controller: null, error: null, remote: true };
 type Desktop = {
   guest: NativeGuestController;
   guests: Map<string, NativeGuestController>;
   anchor: unknown;
-  listeners: Set<Listener>;
+  panels: Map<Listener, PanelRef | null>;
   snapshot: Snapshot;
   timer: ReturnType<typeof setTimeout> | null;
   stopped: boolean;
 };
+// Paseo can keep several panels for one workspace mounted when switching chats.
+// Resolve their current DOM refs again when visibility changes without a React remount.
+function presentVisiblePanel(desktop: Desktop) {
+  let anchor = null;
+  for (const ref of desktop.panels.values()) {
+    const node = ref?.current as {
+      getBoundingClientRect(): { width: number; height: number };
+      checkVisibility?(options: { checkVisibilityCSS: boolean; checkOpacity: boolean }): boolean;
+    } | null;
+    if (!node) continue;
+    const bounds = node.getBoundingClientRect();
+    if (bounds.width <= 0 || bounds.height <= 0 ||
+      node.checkVisibility?.({ checkVisibilityCSS: true, checkOpacity: true }) === false) continue;
+    anchor = node;
+    if (anchor === desktop.anchor) break;
+  }
+  if (desktop.anchor !== anchor) {
+    desktop.anchor = anchor;
+    desktop.guest.present(anchor);
+  }
+}
 const IDLE_WORKSPACE_MS = 60_000;
 const MAX_SAVED_WORKSPACES = 128;
 type SavedWorkspace = { tabs: Array<{ id: string; url: string }>; selected: string };
@@ -73,10 +95,10 @@ export class NativeDesktopService {
     if (!desktop || desktop.stopped) throw Error("Native browser is not ready");
     desktop.guest.openDevTools();
   }
-  attachPanel(scope: NativeBrowserScope, node: unknown, initialUrl: string, listener: Listener) {
+  attachPanel(scope: NativeBrowserScope, panel: PanelRef, initialUrl: string, listener: Listener) {
     const { workspaceId } = scope;
     if (this.stopped) return () => {};
-    if (this.workspaces.has(workspaceId)) return this.attach(scope, node, initialUrl, listener);
+    if (this.workspaces.has(workspaceId)) return this.attach(scope, panel, initialUrl, listener);
     let cancelled = false;
     let detach: (() => void) | undefined;
     void (async () => {
@@ -88,7 +110,7 @@ export class NativeDesktopService {
         listener({ ...REMOTE_SNAPSHOT });
         return;
       }
-      detach = this.attach(scope, node, initialUrl, listener);
+      detach = this.attach(scope, panel, initialUrl, listener);
     })().catch((error) => {
       if (!cancelled && !this.stopped)
         listener({ state: null, controller: null, error: String(error), remote: false });
@@ -160,15 +182,15 @@ export class NativeDesktopService {
     }
     return desktop.guest.execute(command);
   }
-  attach(scope: NativeBrowserScope, node: unknown, initialUrl: string, listener: Listener) {
+  attach(scope: NativeBrowserScope, panel: PanelRef | null, initialUrl: string, listener: Listener) {
     const { workspaceId } = scope;
     if (this.stopped) return () => {};
     let desktop = this.workspaces.get(workspaceId);
     if (!desktop) {
-      const listeners = new Set<Listener>();
+      const panels = new Map<Listener, PanelRef | null>();
       const snapshot: Snapshot = { state: null, controller: null, error: null, remote: false };
       const publish = () => {
-        for (const listener of listeners) listener({ ...snapshot });
+        for (const listener of panels.keys()) listener({ ...snapshot });
       };
       const onError = (error: string) => {
         snapshot.error = error;
@@ -182,7 +204,7 @@ export class NativeDesktopService {
           restored.set(created.id, created.guest);
         }
         if (!restored.size) {
-          const created = this.createGuest(scope, node, initialUrl, onError);
+          const created = this.createGuest(scope, null, initialUrl, onError);
           restored.set(created.id, created.guest);
         }
       } catch (error) {
@@ -193,8 +215,8 @@ export class NativeDesktopService {
       desktop = {
         guest: (saved && restored.get(saved.selected)) || restored.values().next().value!,
         guests: restored,
-        anchor: node,
-        listeners,
+        anchor: undefined,
+        panels,
         snapshot,
         timer: null,
         stopped: false,
@@ -212,6 +234,7 @@ export class NativeDesktopService {
       const pump = async () => {
         if (owned.stopped) return;
         try {
+          presentVisiblePanel(owned);
           const guest = owned.guest;
           guest.inputEnabled(true);
           snapshot.state = guest.state();
@@ -247,22 +270,22 @@ export class NativeDesktopService {
             this.workspaces.delete(workspaceId);
             Object.assign(snapshot, REMOTE_SNAPSHOT);
             publish();
-            owned.listeners.clear();
+            owned.panels.clear();
             return;
           }
           snapshot.controller = reply.controller;
           snapshot.error = captureError;
           streaming = reply.streaming;
-          if (owned.listeners.size || streaming || reply.controller || reply.commands.length ||
+          if (owned.panels.size || streaming || reply.controller || reply.commands.length ||
             completed.length || executing) lastActiveAt = Date.now();
-          if (!owned.listeners.size && !streaming && !reply.controller &&
+          if (!owned.panels.size && !streaming && !reply.controller &&
             !reply.commands.length && !completed.length && !executing &&
             Date.now() - lastActiveAt >= IDLE_WORKSPACE_MS) {
             const { released } = await this.client.rpc(nativeReleaseRpc, {
               workspaceId, clientId: this.clientId,
             });
             if (owned.stopped) return;
-            if (released && !owned.listeners.size) {
+            if (released && !owned.panels.size) {
               const tabs = [...owned.guests].map(([id, guest]) => ({
                 id, url: guest.state()?.url ?? "about:blank",
               }));
@@ -309,21 +332,20 @@ export class NativeDesktopService {
         if (!owned.stopped)
           owned.timer = setTimeout(
             () => void pump(),
-            streaming ? 66 : owned.listeners.size ? 150 : 1500,
+            streaming ? 66 : owned.panels.size ? 150 : 1500,
           );
       };
       void pump();
     }
     const owned = desktop;
-    owned.anchor = node;
-    owned.guest.present(node);
-    owned.listeners.add(listener);
+    owned.panels.set(listener, panel);
+    presentVisiblePanel(owned);
     listener({ ...owned.snapshot });
     return () => {
-      owned.listeners.delete(listener);
-      if (owned.stopped || owned.listeners.size) return;
-      owned.anchor = null;
-      owned.guest.present(null);
+      owned.panels.delete(listener);
+      if (owned.stopped) return;
+      presentVisiblePanel(owned);
+      if (owned.panels.size) return;
       if (owned.snapshot.controller === this.clientId)
         void this.client
           .rpc(nativeControlRpc, { workspaceId, viewerId: this.clientId, action: "release" })
@@ -337,7 +359,7 @@ export class NativeDesktopService {
       desktop.stopped = true;
       if (desktop.timer) clearTimeout(desktop.timer);
       for (const guest of desktop.guests.values()) guest.dispose();
-      desktop.listeners.clear();
+      desktop.panels.clear();
     }
     this.workspaces.clear();
     this.savedWorkspaces.clear();
