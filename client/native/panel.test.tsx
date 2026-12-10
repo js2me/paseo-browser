@@ -61,7 +61,7 @@ vi.mock("../workspace/use-browser-frame-buffer", () => ({
 import { NativeBrowserPanel } from "./panel";
 
 let tree: any;
-const props = { workspaceId:"workspace", tab:{}, theme:{colors:{}}, layout:{compact:true} } as any;
+const props = { host: { id: "host" }, workspaceId:"workspace", tab:{}, theme:{colors:{}}, layout:{compact:true} } as any;
 function render() {
   fixture.index = 0; fixture.effects = [];
   tree = NativeBrowserPanel(props);

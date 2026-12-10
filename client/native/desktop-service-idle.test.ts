@@ -16,6 +16,9 @@ vi.mock("../workspace/web", () => ({
 }));
 import { NativeDesktopService } from "./desktop-service";
 
+const scope = { serverId: "host", workspaceId: "workspace" };
+const paseo = { hosts: { list: async () => ({ self: { serverId: scope.serverId } }) } } as any;
+
 const services: NativeDesktopService[] = [];
 afterEach(() => {
   for (const service of services.splice(0)) service.dispose();
@@ -31,14 +34,14 @@ function fixture() {
     const commands = state.commands.splice(0);
     return { accepted: true, ...state, commands };
   });
-  const service = new NativeDesktopService({ rpc: rpc as any });
+  const service = new NativeDesktopService({ paseo, rpc: rpc as any });
   services.push(service);
   return { service, rpc, state };
 }
 
 it("disposes parked tabs, stops their heartbeat and restores URLs, IDs and selection", async () => {
   const { service, rpc, state } = fixture();
-  const detach = service.attach("workspace", {}, "https://first.test/", () => {});
+  const detach = service.attach(scope, {}, "https://first.test/", () => {});
   await vi.advanceTimersByTimeAsync(0);
   state.commands.push({ id: "new-tab", operation: "tabs.create", input: { url: "https://second.test/" } });
   await vi.advanceTimersByTimeAsync(300);
@@ -49,7 +52,7 @@ it("disposes parked tabs, stops their heartbeat and restores URLs, IDs and selec
   const calls = rpc.mock.calls.length;
   await vi.advanceTimersByTimeAsync(10_000);
   expect(rpc).toHaveBeenCalledTimes(calls);
-  service.attach("workspace", {}, "about:blank", () => {});
+  service.attach(scope, {}, "about:blank", () => {});
   await vi.advanceTimersByTimeAsync(0);
   expect(guests.slice(2).map((guest) => guest.state())).toEqual([
     { browserId: "guest-0", url: "https://first.test/" },
@@ -60,7 +63,7 @@ it("disposes parked tabs, stops their heartbeat and restores URLs, IDs and selec
 
 it.each(["panel", "viewer", "controller", "command"])("retains a workspace with an active %s", async (active) => {
   const { service, rpc, state } = fixture();
-  const detach = service.attach("workspace", {}, "https://example.test/", () => {});
+  const detach = service.attach(scope, {}, "https://example.test/", () => {});
   await vi.advanceTimersByTimeAsync(0);
   if (active !== "panel") detach();
   if (active === "viewer") state.streaming = true;
@@ -79,7 +82,7 @@ it("respects relay refusal when remote work arrives during idle collection", asy
   const implementation = rpc.getMockImplementation()!;
   rpc.mockImplementation(async (contract, input) => contract.name === "native.release"
     ? { released: false } : implementation(contract, input));
-  service.attach("workspace", {}, "https://example.test/", () => {})();
+  service.attach(scope, {}, "https://example.test/", () => {})();
   await vi.advanceTimersByTimeAsync(65_000);
   expect(rpc.mock.calls.some(([contract]) => contract.name === "native.release")).toBe(true);
   expect(guests[0].dispose).not.toHaveBeenCalled();
@@ -90,10 +93,10 @@ it("does not unload a panel reattached while the relay release is in flight", as
   const implementation = rpc.getMockImplementation()!;
   rpc.mockImplementation(async (contract, input) => {
     if (contract.name !== "native.release") return implementation(contract, input);
-    service.attach("workspace", {}, "about:blank", () => {});
+    service.attach(scope, {}, "about:blank", () => {});
     return { released: true };
   });
-  service.attach("workspace", {}, "https://example.test/", () => {})();
+  service.attach(scope, {}, "https://example.test/", () => {})();
   await vi.advanceTimersByTimeAsync(65_000);
   expect(guests[0].dispose).not.toHaveBeenCalled();
   expect(guests).toHaveLength(1);
@@ -101,7 +104,7 @@ it("does not unload a panel reattached while the relay release is in flight", as
 
 it("restores a suspended workspace for a remote request without mounting a panel", async () => {
   const { service, rpc } = fixture();
-  service.attach("workspace", {}, "https://example.test/", () => {})();
+  service.attach(scope, {}, "https://example.test/", () => {})();
   await vi.advanceTimersByTimeAsync(62_000);
   expect(guests[0].dispose).toHaveBeenCalledTimes(1);
   const implementation = rpc.getMockImplementation()!;
@@ -119,7 +122,7 @@ it("ignores a late exchange reply after the service has stopped", async () => {
   const { service, rpc } = fixture();
   let respond!: (value: unknown) => void;
   rpc.mockImplementation(() => new Promise((resolve) => { respond = resolve; }));
-  service.attach("workspace", {}, "https://example.test/", () => {});
+  service.attach(scope, {}, "https://example.test/", () => {});
   service.dispose();
   respond({ accepted: true, streaming: false, controller: null,
     commands: [{ id: "late", operation: "tabs.create", input: {} }] });

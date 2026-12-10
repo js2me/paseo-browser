@@ -23,6 +23,7 @@ import { useMirrorGesture } from "./use-mirror-gesture";
 const nativeTabState = z.object({ url: z.string().default("about:blank") });
 export function NativeBrowserPanel({
   workspaceId,
+  host: { id: serverId },
   theme,
   layout,
   tab,
@@ -46,6 +47,8 @@ export function NativeBrowserPanel({
     [service],
   );
   const desktop = Boolean(nativeDesktopBrowserApi());
+  const [remote, setRemote] = useState(false);
+  const local = desktop && !remote;
   const host = useRef<View | null>(null);
   const [state, setState] = useState<NativeState | null>(null);
   const stateRef = useRef<NativeState | null>(null);
@@ -78,18 +81,19 @@ export function NativeBrowserPanel({
   const action = useRpc(nativeActionRpc);
 
   useEffect(() => {
-    if (!desktop) return;
+    if (!local) return;
     if (!service) {
       setConnectionError("Reload the plugin to reconnect its native browser service.");
       return;
     }
-    return service.attach(workspaceId, host.current, remembered.url, (snapshot) => {
+    return service.attachPanel({ serverId, workspaceId }, host.current, remembered.url, (snapshot) => {
+      if (snapshot.remote) setRemote(true);
       setState(snapshot.state);
       setConnectionError(snapshot.error);
     });
-  }, [desktop, workspaceId, clientId, service]);
+  }, [local, serverId, workspaceId, service]);
   useEffect(() => {
-    if (desktop) return;
+    if (local) return;
     if (!active) {
       reset();
       return;
@@ -101,9 +105,17 @@ export function NativeBrowserPanel({
       try {
         const reply = await watch({ workspaceId, viewerId: clientId, afterSequence: sequence });
         if (stopped) return;
-        if (stateRef.current?.browserId !== reply.state?.browserId) reset();
+        if (stateRef.current?.browserId !== reply.state?.browserId) {
+          sequence = 0;
+          reset();
+        }
         stateRef.current = reply.state;
         setState(reply.state);
+        if (!reply.connected && desktop) {
+          setConnectionError(null);
+          setRemote(false);
+          return;
+        }
         discardObsoletePending();
         if (reply.frame) {
           sequence = reply.frame.sequence;
@@ -124,7 +136,7 @@ export function NativeBrowserPanel({
       stopped = true;
       clearTimeout(timer);
     };
-  }, [desktop, workspaceId, clientId, watch, active, receive, reset, discardObsoletePending, frameScope]);
+  }, [local, desktop, workspaceId, clientId, watch, active, receive, reset, discardObsoletePending, frameScope]);
   const run = async (
     operation:
       | "navigate"
@@ -205,7 +217,7 @@ export function NativeBrowserPanel({
         >
           <Text style={{ color: theme.colors.accentForeground, fontSize: 13, fontWeight: "600" }}>Go</Text>
         </Pressable>
-        {desktop && (
+        {local && (
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="Open Chrome DevTools"
@@ -256,7 +268,7 @@ export function NativeBrowserPanel({
           {error}
         </Text>
       )}
-      {desktop ? (
+      {local ? (
         <View ref={host} style={{ flex: 1, minHeight: 100 }} />
       ) : (
         <Pressable
@@ -314,7 +326,7 @@ export function NativeBrowserPanel({
           )}
         </Pressable>
       )}
-      {!desktop && (
+      {!local && (
         <View style={{ flexDirection: "row", gap: 8, padding: 8 }}>
           <TextInput
             accessibilityLabel="Type in browser"
@@ -357,11 +369,11 @@ export function NativeBrowserPanel({
         </View>
       )}
       <Text style={{ color: theme.colors.foregroundMuted, padding: 6, fontSize: 11 }}>
-        {desktop
+        {local
           ? "Native Chromium"
           : `Live desktop broadcast${layout.compact ? "" : " · same browser session"}`}{" "}
         · Shared control · {state?.title || state?.url || "No page"}
-        {desktop && state && !state.cdp ? " · Update Paseo Desktop for full DevTools" : ""}
+        {local && state && !state.cdp ? " · Update Paseo Desktop for full DevTools" : ""}
       </Text>
     </View>
   );

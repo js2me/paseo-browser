@@ -10,12 +10,20 @@ import {
 } from "../../shared/native/contracts";
 import {
   mountNativeGuest,
+  isLocalNativeBrowserHost,
+  type NativeBrowserScope,
   nativeDesktopBrowserApi,
   createNativeBrowserId,
   type NativeGuestController,
 } from "../workspace/web";
-type Snapshot = { state: NativeState | null; controller: string | null; error: string | null };
+type Snapshot = {
+  state: NativeState | null;
+  controller: string | null;
+  error: string | null;
+  remote: boolean;
+};
 type Listener = (snapshot: Snapshot) => void;
+const REMOTE_SNAPSHOT: Snapshot = { state: null, controller: null, error: null, remote: true };
 type Desktop = {
   guest: NativeGuestController;
   guests: Map<string, NativeGuestController>;
@@ -36,17 +44,21 @@ export class NativeDesktopService {
   private stopped = false;
   private presenceTimer: ReturnType<typeof setTimeout> | null = null;
 
-  constructor(private client: Pick<PluginClientContext, "rpc">) {}
+  constructor(private client: Pick<PluginClientContext, "rpc" | "paseo">) {}
   /** Host remote requests even when this workspace has never been shown on desktop. */
   start() {
     if (this.stopped || this.presenceTimer || !nativeDesktopBrowserApi()) return;
+    let serverId: string | undefined;
     const poll = async () => {
       try {
         const presence = await this.client.rpc(nativePresenceRpc, {});
         if (this.stopped) return;
         for (const workspaceId of presence.requestedWorkspaceIds) {
           if (this.workspaces.has(workspaceId) || presence.workspaceIds.includes(workspaceId)) continue;
-          const detach = this.attach(workspaceId, null, "about:blank", () => {});
+          serverId ??= (await this.client.paseo.hosts.list()).self.serverId;
+          if (this.stopped) return;
+          if (this.workspaces.has(workspaceId)) continue;
+          const detach = this.attach({ serverId, workspaceId }, null, "about:blank", () => {});
           detach();
         }
       } catch (error) {
@@ -61,18 +73,40 @@ export class NativeDesktopService {
     if (!desktop || desktop.stopped) throw Error("Native browser is not ready");
     desktop.guest.openDevTools();
   }
+  attachPanel(scope: NativeBrowserScope, node: unknown, initialUrl: string, listener: Listener) {
+    const { workspaceId } = scope;
+    if (this.stopped) return () => {};
+    if (this.workspaces.has(workspaceId)) return this.attach(scope, node, initialUrl, listener);
+    let cancelled = false;
+    let detach: (() => void) | undefined;
+    void (async () => {
+      const presence = await this.client.rpc(nativePresenceRpc, {}).catch(() => null);
+      if (cancelled || this.stopped) return;
+      // This avoids opening a second WebView in the common case. The exchange
+      // still decides ownership if two desktops open the workspace concurrently.
+      if (presence?.workspaceIds.includes(workspaceId) && !this.workspaces.has(workspaceId)) {
+        listener({ ...REMOTE_SNAPSHOT });
+        return;
+      }
+      detach = this.attach(scope, node, initialUrl, listener);
+    })().catch((error) => {
+      if (!cancelled && !this.stopped)
+        listener({ state: null, controller: null, error: String(error), remote: false });
+    });
+    return () => { cancelled = true; detach?.(); };
+  }
   private createGuest(
-    workspaceId: string,
+    scope: NativeBrowserScope,
     node: unknown,
     url: string,
     onError: (message: string) => void,
     id = createNativeBrowserId(),
   ) {
-    const guest = mountNativeGuest(node, workspaceId, id, onError, url);
+    const guest = mountNativeGuest(node, scope, id, onError, url);
     if (!guest) throw Error("Native Chromium requires the Paseo desktop application");
     return { id, guest };
   }
-  private async execute(workspaceId: string, desktop: Desktop, command: NativeCommand) {
+  private async execute(scope: NativeBrowserScope, desktop: Desktop, command: NativeCommand) {
     const tabs = () =>
       [...desktop.guests].map(([browserId, guest]) => ({
         browserId,
@@ -84,7 +118,7 @@ export class NativeDesktopService {
     if (command.operation === "tabs.create") {
       if (desktop.guests.size >= 8) throw Error("Native browser tab limit reached");
       const created = this.createGuest(
-        workspaceId,
+        scope,
         desktop.anchor,
         String(command.input.url ?? "about:blank"),
         (message) => {
@@ -108,7 +142,7 @@ export class NativeDesktopService {
       const current = [...desktop.guests].find(([, guest]) => guest === desktop.guest);
       if (!current) throw Error("Native tab is unavailable");
       if (desktop.guests.size === 1) {
-        const created = this.createGuest(workspaceId, desktop.anchor, "about:blank", (message) => {
+        const created = this.createGuest(scope, desktop.anchor, "about:blank", (message) => {
           desktop.snapshot.error = message;
         });
         desktop.guests.set(created.id, created.guest);
@@ -119,14 +153,20 @@ export class NativeDesktopService {
       desktop.guest.present(desktop.anchor);
       return { closed: true };
     }
+    if (command.operation === "automation" && command.input.name === "upload" &&
+      await isLocalNativeBrowserHost(scope.serverId)) {
+      const workspace = await this.client.paseo.workspaces.ref(scope.workspaceId).refresh();
+      return desktop.guest.execute(command, workspace?.workspaceDirectory ?? null);
+    }
     return desktop.guest.execute(command);
   }
-  attach(workspaceId: string, node: unknown, initialUrl: string, listener: Listener) {
+  attach(scope: NativeBrowserScope, node: unknown, initialUrl: string, listener: Listener) {
+    const { workspaceId } = scope;
     if (this.stopped) return () => {};
     let desktop = this.workspaces.get(workspaceId);
     if (!desktop) {
       const listeners = new Set<Listener>();
-      const snapshot: Snapshot = { state: null, controller: null, error: null };
+      const snapshot: Snapshot = { state: null, controller: null, error: null, remote: false };
       const publish = () => {
         for (const listener of listeners) listener({ ...snapshot });
       };
@@ -138,11 +178,11 @@ export class NativeDesktopService {
       const restored = new Map<string, NativeGuestController>();
       try {
         for (const tab of saved?.tabs ?? []) {
-          const created = this.createGuest(workspaceId, null, tab.url, onError, tab.id);
+          const created = this.createGuest(scope, null, tab.url, onError, tab.id);
           restored.set(created.id, created.guest);
         }
         if (!restored.size) {
-          const created = this.createGuest(workspaceId, node, initialUrl, onError);
+          const created = this.createGuest(scope, node, initialUrl, onError);
           restored.set(created.id, created.guest);
         }
       } catch (error) {
@@ -202,11 +242,12 @@ export class NativeDesktopService {
           }
           if (owned.stopped) return;
           if (!reply.accepted) {
-            snapshot.error = "This native browser is hosted by another desktop.";
-            publish();
             owned.stopped = true;
             for (const tab of owned.guests.values()) tab.dispose();
             this.workspaces.delete(workspaceId);
+            Object.assign(snapshot, REMOTE_SNAPSHOT);
+            publish();
+            owned.listeners.clear();
             return;
           }
           snapshot.controller = reply.controller;
@@ -241,7 +282,7 @@ export class NativeDesktopService {
           publish();
           for (const command of reply.commands) {
             executing++;
-            void this.execute(workspaceId, owned, command).then(
+            void this.execute(scope, owned, command).then(
               (result) => { if (!owned.stopped) results.push({ id: command.id, result }); },
               (error) => { if (!owned.stopped) results.push({ id: command.id, error: String(error) }); },
             ).finally(() => { executing--; });
@@ -280,7 +321,7 @@ export class NativeDesktopService {
     listener({ ...owned.snapshot });
     return () => {
       owned.listeners.delete(listener);
-      if (owned.listeners.size) return;
+      if (owned.stopped || owned.listeners.size) return;
       owned.anchor = null;
       owned.guest.present(null);
       if (owned.snapshot.controller === this.clientId)

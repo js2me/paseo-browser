@@ -33,6 +33,8 @@ const output = await build({
 });
 const errors: string[] = [];
 let hideRequested = false;
+let mirrorRequested = false;
+let desktopMirror: { decoded: boolean; hasGuest: boolean; hasDevTools: boolean; hasBridge: boolean } | undefined;
 let mobileInputs = 0;
 const rpc: any = {
   "native.presence": () => relay.presence(),
@@ -50,8 +52,16 @@ const http = createServer(async (req, res) => {
   try {
     if (req.url === "/desktop-test-command") {
       res.setHeader("Content-Type", "application/json");
-      res.end(JSON.stringify({ hide: hideRequested }));
+      res.end(JSON.stringify({ hide: hideRequested, mirror: mirrorRequested }));
       hideRequested = false;
+      mirrorRequested = false;
+      return;
+    }
+    if (req.url === "/desktop-mirror-result" && req.method === "POST") {
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      desktopMirror = JSON.parse(body);
+      res.end();
       return;
     }
     if (req.url === "/app.js") {
@@ -89,17 +99,41 @@ assert.ok(address && typeof address === "object");
 const url = `http://127.0.0.1:${address.port}`;
 await writeFile(
   join(directory, "preload.cjs"),
-  `const {contextBridge,ipcRenderer}=require('electron');contextBridge.exposeInMainWorld('paseoDesktop',{browser:{profilePartition:'persist:paseo-browser',registerAttachedBrowser:input=>ipcRenderer.invoke('register',input),unregisterWorkspaceBrowser:id=>ipcRenderer.invoke('unregister',id),captureNativeFrame:input=>ipcRenderer.invoke('paseo:browser:native-frame',input),sendNativeCommand:input=>ipcRenderer.invoke('paseo:browser:native-command',input),readNativeEvents:input=>ipcRenderer.invoke('paseo:browser:native-events',input),executeAutomationCommand:input=>ipcRenderer.invoke('paseo:browser:execute-automation-command',input)}});`,
+  `const {contextBridge,ipcRenderer}=require('electron');contextBridge.exposeInMainWorld('paseoDesktop',{browser:{profilePartition:'persist:paseo-browser',registerAttachedBrowser:input=>ipcRenderer.invoke('register',input),unregisterWorkspaceBrowser:id=>ipcRenderer.invoke('unregister',id),captureNativeFrame:input=>ipcRenderer.invoke('paseo:browser:native-frame',input),sendNativeCommand:input=>ipcRenderer.invoke('paseo:browser:native-command',input),readNativeEvents:input=>ipcRenderer.invoke('paseo:browser:native-events',input),executeAutomationCommand:(input,context)=>ipcRenderer.invoke('paseo:browser:execute-automation-command',input,context)}});`,
 );
 const main = `import {app,BrowserWindow,ipcMain,session,webContents} from 'electron';
 import {registerBrowserAutomationIpc} from ${JSON.stringify(join(checkout, "packages/desktop/src/features/browser-automation/ipc.ts"))};
 import {registerAttachedPaseoBrowser,unregisterPaseoBrowserFromHost} from ${JSON.stringify(join(checkout, "packages/desktop/src/features/browser-webviews/index.ts"))};
 app.setPath('userData',${JSON.stringify(join(directory, "profile"))});app.on('window-all-closed',()=>app.quit());
 app.whenReady().then(async()=>{registerBrowserAutomationIpc();
-ipcMain.handle('register',(event,input)=>{const ok=registerAttachedPaseoBrowser({...input,sender:event.sender,profileSession:session.fromPartition('persist:paseo-browser'),findWebContents:id=>webContents.fromId(id)});if(!ok)throw Error('Guest registration failed');});
+ipcMain.handle('register',(event,input)=>{const ok=registerAttachedPaseoBrowser({...input,sender:event.sender,profileSession:session.fromPartition('persist:paseo-browser'),sessionFromPartition:partition=>session.fromPartition(partition),findWebContents:id=>webContents.fromId(id)});if(!ok)throw Error('Guest registration failed');});
 ipcMain.handle('unregister',(event,id)=>unregisterPaseoBrowserFromHost(event.sender.id,id));
-const window=new BrowserWindow({show:true,width:1280,height:900,webPreferences:{webviewTag:true,preload:${JSON.stringify(join(directory, "preload.cjs"))},sandbox:true,contextIsolation:true,nodeIntegration:false,backgroundThrottling:false}});
-window.webContents.on('console-message',(...args)=>console.log('RENDERER',...args.slice(1)));window.webContents.on('did-fail-load',(...args)=>console.log('LOAD FAILED',...args.slice(1)));setTimeout(async()=>console.log('STATE',await window.webContents.executeJavaScript('JSON.stringify({text:document.body.innerText,html:document.body.innerHTML.slice(0,1500),host:!!globalThis.paseoDesktop})')),2000);await window.loadURL(${JSON.stringify(url)});setInterval(async()=>{const result=await(await fetch(${JSON.stringify(url + "/desktop-test-command")})).json();if(result.hide){await window.webContents.executeJavaScript('globalThis.nativeTestHide()');window.hide();}},100);});
+const newWindow=()=>new BrowserWindow({show:true,width:1280,height:900,webPreferences:{webviewTag:true,preload:${JSON.stringify(join(directory, "preload.cjs"))},sandbox:true,contextIsolation:true,nodeIntegration:false,backgroundThrottling:false}});
+const window=newWindow();
+window.webContents.on('console-message',(...args)=>console.log('RENDERER',...args.slice(1)));window.webContents.on('did-fail-load',(...args)=>console.log('LOAD FAILED',...args.slice(1)));setTimeout(async()=>console.log('STATE',await window.webContents.executeJavaScript('JSON.stringify({text:document.body.innerText,html:document.body.innerHTML.slice(0,1500),host:!!globalThis.paseoDesktop})')),2000);
+await window.loadURL(${JSON.stringify(url)});
+setInterval(async()=>{
+  const result=await(await fetch(${JSON.stringify(url + "/desktop-test-command")})).json();
+  if(result.hide){await window.webContents.executeJavaScript('globalThis.nativeTestHide()');window.hide();}
+  if(result.mirror){
+    const mirror=newWindow();
+    await mirror.loadURL(${JSON.stringify(url)});
+    try {
+      let snapshot;
+      for(let i=0;i<100;i++){
+        snapshot=await mirror.webContents.executeJavaScript(\`({
+          decoded: [...document.images].some(image => image.alt === 'Live native browser' && image.naturalWidth > 0),
+          hasGuest: !!document.querySelector('webview'),
+          hasDevTools: !!document.querySelector('[aria-label="Open Chrome DevTools"]'),
+          hasBridge: !!globalThis.paseoDesktop?.browser,
+        })\`);
+        if(snapshot.decoded)break;
+        await new Promise(resolve=>setTimeout(resolve,100));
+      }
+      await fetch(${JSON.stringify(url + "/desktop-mirror-result")},{method:'POST',body:JSON.stringify(snapshot)});
+    } finally { mirror.close(); }
+  }
+},100);});
 `;
 await build({
   stdin: { contents: main, resolveDir: process.cwd(), sourcefile: "native-main.ts" },
@@ -268,6 +302,12 @@ try {
   assert.equal((await call("shared_browser_tabs")).tabs.length, 2);
   await call("shared_browser_tab_close");
   assert.equal((await call("shared_browser_tabs")).tabs.length, 1);
+  const hostBrowserId = relay.watch("native-test", "test-native-monitor", 0).state?.browserId;
+  assert.ok(hostBrowserId);
+  mirrorRequested = true;
+  for (let i = 0; i < 120 && !desktopMirror; i++) await pause(100);
+  assert.deepEqual(desktopMirror, { decoded: true, hasGuest: false, hasDevTools: false, hasBridge: true });
+  assert.equal(relay.watch("native-test", "test-native-monitor", 0).state?.browserId, hostBrowserId);
   const button = await call("evaluate_script", {
     function:
       '() => {const r=document.querySelector("button").getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}}',

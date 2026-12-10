@@ -1,4 +1,4 @@
-Paseo Browser lets people and agents use a shared browser in a workspace. On Paseo Desktop it embeds a native Chromium tab, with a DevTools button for the selected tab. Mobile and web clients can view and interact with a live broadcast of that same desktop session. Tabs, cookies and page state stay with the desktop browser.
+Paseo Browser lets people and agents use a shared browser in a workspace. On Paseo Desktop it embeds a native Chromium tab, with a DevTools button for the selected tab. Other desktops, mobile and web clients can view and interact with a live broadcast of that same desktop session from the same workspace. Tabs, cookies and page state stay with the desktop browser.
 
 ## Setup and compatibility
 

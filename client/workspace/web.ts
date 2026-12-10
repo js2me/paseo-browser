@@ -410,6 +410,8 @@ interface NativeDesktopBrowserApi {
   nativeBridgeVersion?: number;
   profilePartition: string;
   registerAttachedBrowser(input: {
+    partition: string;
+    serverId: string;
     browserId: string;
     workspaceId: string;
     webContentsId: number;
@@ -417,6 +419,7 @@ interface NativeDesktopBrowserApi {
   unregisterWorkspaceBrowser(browserId: string): Promise<unknown>;
   executeAutomationCommand(
     input: unknown,
+    context: { serverId: string; uploadRoot: string | null },
   ): Promise<{ ok: boolean; result?: unknown; error?: { message: string } }>;
   captureNativeFrame?(input: {
     browserId: string;
@@ -520,18 +523,28 @@ async function encodeNativeScreenshot(document: unknown, browserId: string, valu
     throw Error("Desktop screenshot exceeds the mobile frame size limit");
   return { data, width: canvas.width, height: canvas.height, capturedAt: Date.now() };
 }
+export type NativeBrowserScope = { serverId: string; workspaceId: string };
+
+export async function isLocalNativeBrowserHost(serverId: string) {
+  const desktop = (globalThis as unknown as {
+    paseoDesktop?: { invoke?(command: string): Promise<{ serverId?: string }> };
+  }).paseoDesktop;
+  const status = await desktop?.invoke?.("desktop_daemon_status");
+  return status?.serverId === serverId;
+}
+
 export interface NativeGuestController {
   openDevTools(): void;
   state(): import("../../shared/native/contracts").NativeState | null;
   capture(sequence: number): Promise<import("../../shared/native/contracts").NativeFrame | null>;
-  execute(command: import("../../shared/native/contracts").NativeCommand): Promise<unknown>;
+  execute(command: import("../../shared/native/contracts").NativeCommand, uploadRoot?: string | null): Promise<unknown>;
   inputEnabled(enabled: boolean): void;
   present(node: unknown | null): void;
   dispose(): void;
 }
 export function mountNativeGuest(
   node: unknown,
-  workspaceId: string,
+  { serverId, workspaceId }: NativeBrowserScope,
   browserId: string,
   onError: (error: string) => void,
   initialUrl = "about:blank",
@@ -572,6 +585,8 @@ export function mountNativeGuest(
   const register = async () => {
     try {
       await api.registerAttachedBrowser({
+        partition: api.profilePartition,
+        serverId,
         browserId,
         workspaceId,
         webContentsId: guest.getWebContentsId(),
@@ -667,6 +682,7 @@ export function mountNativeGuest(
     name: unknown,
     args: Record<string, unknown> | undefined,
     cwd?: unknown,
+    uploadRoot: string | null = null,
   ) => {
     const before = generation;
     const result = await api.executeAutomationCommand({
@@ -678,7 +694,7 @@ export function mountNativeGuest(
         command: name,
         args: { ...args, browserId },
       },
-    });
+    }, { serverId, uploadRoot });
     if (!result.ok) throw Error(result.error?.message ?? "Native automation failed");
     const pointer = result.result as { x?: unknown; y?: unknown; targetX?: unknown; targetY?: unknown } | undefined;
     const x = pointer?.targetX ?? pointer?.x, y = pointer?.targetY ?? pointer?.y;
@@ -706,7 +722,7 @@ export function mountNativeGuest(
           requestId: `native-broadcast-${browserId}-${sequence}`,
           workspaceId,
           command: { command: "screenshot", args: { browserId, fullPage: false } },
-        });
+        }, { serverId, uploadRoot: null });
         if (disposed || before !== generation) return null;
         if (!reply.ok) throw Error(reply.error?.message ?? "Desktop screenshot failed");
         const frame = await encodeNativeScreenshot(document, browserId, reply.result);
@@ -753,7 +769,7 @@ export function mountNativeGuest(
       lastFrameReceivedAt = Date.now();
       return { ...frame, sequence, generation, browserId };
     },
-    async execute(command) {
+    async execute(command, uploadRoot) {
       if (!ready || disposed) throw Error("Native browser is not ready");
       const input = command.input;
       if (command.operation === "tabs.list") return { tabs: [state()] };
@@ -909,7 +925,7 @@ export function mountNativeGuest(
         throw Error("Unknown cookie action");
       }
       if (command.operation === "automation")
-        return runAutomation(command.id, input.name, input.args as Record<string, unknown>, input.cwd);
+        return runAutomation(command.id, input.name, input.args as Record<string, unknown>, input.cwd, uploadRoot);
       throw Error(`Unknown native browser operation: ${command.operation}`);
     },
     inputEnabled(enabled) {

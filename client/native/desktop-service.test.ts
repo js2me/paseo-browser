@@ -16,18 +16,50 @@ vi.mock("../workspace/web", () => ({
 }));
 import { NativeDesktopService } from "./desktop-service";
 
+const scope = { serverId: "host", workspaceId: "workspace" };
+const paseo = { hosts: { list: async () => ({ self: { serverId: scope.serverId } }) } } as any;
+
 afterEach(() => { vi.useRealTimers(); guests.length = 0; });
+
+it("mirrors an already hosted workspace without creating a local guest", async () => {
+  vi.useFakeTimers();
+  const rpc = vi.fn(async () => ({ workspaceIds: ["workspace"], requestedWorkspaceIds: [] }));
+  const service = new NativeDesktopService({ paseo, rpc: rpc as any });
+  const listener = vi.fn();
+  const detach = service.attachPanel(scope, {}, "https://example.test/", listener);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(guests).toHaveLength(0);
+  expect(listener).toHaveBeenCalledWith({ remote: true, state: null, controller: null, error: null });
+  detach();
+  service.dispose();
+});
+
+it("hands a rejected desktop panel off to the mirror without publishing its local guest", async () => {
+  vi.useFakeTimers();
+  const rpc = vi.fn(async () => ({ accepted: false, controller: null, streaming: false, commands: [] }));
+  const service = new NativeDesktopService({ paseo, rpc: rpc as any });
+  const listener = vi.fn();
+  const detach = service.attach(scope, {}, "about:blank", listener);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(listener).toHaveBeenLastCalledWith({ remote: true, state: null, controller: null, error: null });
+  expect(guests[0].dispose).toHaveBeenCalledTimes(1);
+  expect(() => service.openDevTools("workspace")).toThrow("not ready");
+  detach();
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(rpc).toHaveBeenCalledTimes(1);
+  service.dispose();
+});
 
 it("opens DevTools on the selected tab without requiring exclusive control", async () => {
   vi.useFakeTimers();
   let controller: string | null = null;
   let commands: any[] = [];
-  const service = new NativeDesktopService({ rpc: vi.fn(async () => {
+  const service = new NativeDesktopService({ paseo, rpc: vi.fn(async () => {
     const next = commands; commands = [];
     return { accepted: true, controller, streaming: false, commands: next };
   }) as any });
   expect(() => service.openDevTools("workspace")).toThrow("not ready");
-  service.attach("workspace", {}, "about:blank", () => {});
+  service.attach(scope, {}, "about:blank", () => {});
   await vi.advanceTimersByTimeAsync(0);
   service.openDevTools("workspace");
   expect(guests[0].openDevTools).toHaveBeenCalledTimes(1);
@@ -51,7 +83,7 @@ it("starts and parks a remotely requested workspace without mounting a panel", a
   const rpc = vi.fn(async (contract: {name: string}) => contract.name === "native.presence"
     ? { workspaceIds: [], requestedWorkspaceIds: ["remote-workspace"] }
     : { accepted: true, controller: null, streaming: true, commands: [] });
-  const service = new NativeDesktopService({ rpc: rpc as any });
+  const service = new NativeDesktopService({ paseo, rpc: rpc as any });
   service.start(); service.start();
   await vi.advanceTimersByTimeAsync(0);
   expect(guests).toHaveLength(1);
@@ -71,8 +103,8 @@ it.each([true, false])("keeps commands and heartbeats running while capture stal
     const next = commands; commands = [];
     return { accepted: true, controller: null, streaming: true, commands: next };
   });
-  const service = new NativeDesktopService({ rpc: rpc as any });
-  service.attach("workspace", {}, "about:blank", () => {});
+  const service = new NativeDesktopService({ paseo, rpc: rpc as any });
+  service.attach(scope, {}, "about:blank", () => {});
   const guest = guests[0];
   guest.state = () => ({ browserId: "guest-0", cdp });
   guest.capture = vi.fn(() => new Promise(() => {}));

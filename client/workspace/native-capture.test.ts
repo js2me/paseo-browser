@@ -43,7 +43,7 @@ async function fixture(bridge = true) {
     ownerDocument: { createElement: (kind: string) => kind === "canvas" ? canvas : guest,
       body: { appendChild: vi.fn() } },
     getBoundingClientRect: () => ({ left: 0, top: 0, width: 1600, height: 1000 }),
-  }, "workspace", "browser", vi.fn())!;
+  }, { serverId: "host", workspaceId: "workspace" }, "browser", vi.fn())!;
   listeners.get("dom-ready")!(); await Promise.resolve(); controller.state();
   vi.setSystemTime(10_100);
   return { controller, listeners, captureNativeFrame, sendNativeCommand,
@@ -89,6 +89,15 @@ it("falls back to a still while screencast startup is pending, without multiplyi
   expect(sendNativeCommand).toHaveBeenCalledTimes(2);
 });
 
+it("sends the registered host with each native automation request", async () => {
+  const { controller, executeAutomationCommand } = await fixture();
+  await controller.execute({ id: "inspect", operation: "automation", input: { name: "snapshot" } });
+  expect(executeAutomationCommand).toHaveBeenCalledExactlyOnceWith({
+    type: "browser.automation.execute.request", requestId: "inspect", workspaceId: "workspace",
+    command: { command: "snapshot", args: { browserId: "browser" } },
+  }, { serverId: "host", uploadRoot: null });
+});
+
 it("broadcasts the same native guest on stock Paseo without a CDP bridge", async () => {
   const { controller, executeAutomationCommand, canvas, fillRect, drawImage, guest } = await fixture(false);
   expect(controller.state()?.cdp).toBe(false);
@@ -97,7 +106,7 @@ it("broadcasts the same native guest on stock Paseo without a CDP bridge", async
   });
   expect(executeAutomationCommand).toHaveBeenCalledWith(expect.objectContaining({
     workspaceId: "workspace", command: { command: "screenshot", args: { browserId: "browser", fullPage: false } },
-  }));
+  }), { serverId: "host", uploadRoot: null });
   expect(fillRect).toHaveBeenCalledWith(0, 0, 1280, 800);
   expect(drawImage).toHaveBeenCalledWith(expect.anything(), 0, 0, 1280, 800);
   expect(canvas.toDataURL).toHaveBeenCalledWith("image/jpeg", 0.65);

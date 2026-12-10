@@ -27,11 +27,12 @@ it("opens real guest DevTools detached only while the guest is ready and alive",
   const controller = mountNativeGuest({
     ownerDocument: { createElement: () => guest, body: { appendChild: vi.fn() } },
     getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600 }),
-  }, "workspace", "browser", vi.fn())!;
+  }, { serverId: "host", workspaceId: "workspace" }, "browser", vi.fn())!;
   expect(() => controller.openDevTools()).toThrow("not ready");
   listeners.get("dom-ready")!();
   await Promise.resolve();
   expect(registerAttachedBrowser).toHaveBeenCalledWith({
+    partition: "persist:paseo-browser", serverId: "host",
     browserId: "browser", workspaceId: "workspace", webContentsId: 42,
   });
   controller.openDevTools();

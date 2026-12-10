@@ -13,7 +13,7 @@ export function WorkspaceBrowserPanel(
   const settings = useSettings(browserSettings);
   if (settings.status !== "ready") return null;
   return settings.values.mode === "hybrid" ? (
-    <NativeBrowserPanel {...props} />
+    <NativeBrowserPanel key={`${props.host.id}/${props.workspaceId}`} {...props} />
   ) : (
     <SharedBrowserPanel {...props} />
   );
