@@ -7,10 +7,10 @@ export function chromeEntry(): string {
 
 export function browserServer(settings: BrowserSettings, nodePath: string, workspaceRoot?: string) {
   if (settings.mode === 'workspace' || settings.mode === 'hybrid') throw new Error('Workspace mode uses the shared supervisor MCP adapters');
-  const args = [chromeEntry(), '--no-usage-statistics', '--no-performance-crux'];
+  const args = [chromeEntry(), '--no-usage-statistics', '--no-performance-crux', '--categoryExperimentalWebmcp=true', '--categoryExperimentalThirdParty=true'];
   if (workspaceRoot) args.push(`--filesystemRoot=${workspaceRoot}`);
   if (settings.mode === 'isolated') {
-    args.push('--isolated');
+    args.push('--isolated', '--chromeArg=--enable-features=WebMCP');
     if (settings.headless) args.push('--headless');
     if (settings.executablePath) args.push(`--executablePath=${settings.executablePath}`);
     for (const arg of settings.chromeArgs) args.push(`--chromeArg=${arg}`);

@@ -240,6 +240,66 @@
       }
     },
     {
+      "name": "execute_3p_developer_tool",
+      "description": "Executes a third-party developer tool exposed by the page.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "pageId": {
+            "type": "number",
+            "description": "Targets a specific page by ID."
+          },
+          "toolName": {
+            "type": "string",
+            "description": "The name of the tool to execute"
+          },
+          "params": {
+            "description": "The JSON-stringified parameters to pass to the tool",
+            "type": "string"
+          }
+        },
+        "required": [
+          "pageId",
+          "toolName"
+        ],
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "execute_webmcp_tool",
+      "description": "Executes a WebMCP tool exposed by the page (for debugging tools, use 'execute_3p_developer_tool').",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "pageId": {
+            "type": "number",
+            "description": "Targets a specific page by ID."
+          },
+          "toolName": {
+            "type": "string",
+            "description": "The name of the WebMCP tool to execute"
+          },
+          "input": {
+            "description": "The JSON-stringified parameters to pass to the WebMCP tool",
+            "type": "string"
+          }
+        },
+        "required": [
+          "pageId",
+          "toolName"
+        ],
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": false
+      }
+    },
+    {
       "name": "fill",
       "description": "Type text into an input, text area or select an option from a <select> element.",
       "inputSchema": {
@@ -529,6 +589,27 @@
       }
     },
     {
+      "name": "list_3p_developer_tools",
+      "description": "Lists all third-party developer tools the page exposes for providing runtime information (including debugging WebMCP tools and tools exposed via the 'devtoolstooldiscovery' event).\nThird-party developer tools can be called via the 'execute_3p_developer_tool()' MCP tool.\nAlternatively, third-party developer tools exposed via the 'devtoolstooldiscovery' event can be executed by calling 'evaluate_script' and adding the\nfollowing command to the script:\n`window.__dtmcp.executeTool(toolName, params)`\nThis might be helpful when the third-party developer tools return non-serializable values or when composing\nthird-party developer tools with additional functionality.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "pageId": {
+            "type": "number",
+            "description": "Targets a specific page by ID."
+          }
+        },
+        "required": [
+          "pageId"
+        ],
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    },
+    {
       "name": "list_console_messages",
       "description": "List all console messages for the target page since the last navigation.",
       "inputSchema": {
@@ -675,6 +756,27 @@
       "inputSchema": {
         "type": "object",
         "properties": {},
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    },
+    {
+      "name": "list_webmcp_tools",
+      "description": "Lists all WebMCP tools the page exposes (excluding debugging tools, which are exposed via 'list_3p_developer_tools').",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "pageId": {
+            "type": "number",
+            "description": "Targets a specific page by ID."
+          }
+        },
+        "required": [
+          "pageId"
+        ],
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false
       },

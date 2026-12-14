@@ -10,7 +10,17 @@ const http = createServer((req, res) => {
   res.setHeader('Content-Type', 'text/html');
   res.end(`<!doctype html><title>Paseo Chrome smoke</title>
     <label>Name<input id="name"></label><button>Submit</button><output></output>
-    <script>document.querySelector('button').addEventListener('click', () => {
+    <form toolname="search" tooldescription="Search" toolautosubmit><input name="q"></form>
+    <script>
+    document.querySelector('form').onsubmit = event => {
+      event.preventDefault();
+      event.respondWith(Promise.resolve({query:event.target.elements.q.value}));
+    };
+    (document.modelContext ?? navigator.modelContext).registerTool({
+      name: 'echo', description: 'Echo text', inputSchema: {type:'object', properties:{text:{type:'string'}}},
+      execute: async ({text}) => ({echoed:text})
+    });
+    document.querySelector('button').addEventListener('click', () => {
       document.querySelector('output').textContent = document.querySelector('input').value;
       console.log('paseo-click'); fetch('/api');
     });</script>`);
@@ -42,6 +52,13 @@ try {
   const match = opened.match(/(?:^|\n)(\d+): Paseo Chrome smoke/);
   assert.ok(match, opened);
   pageId = Number(match[1]);
+  const listed = text(await call('list_webmcp_tools'));
+  assert.match(listed, /echo/);
+  assert.match(listed, /search/);
+  const echoed = text(await call('execute_webmcp_tool', {toolName:'echo', input:JSON.stringify({text:'hello WebMCP'})}));
+  assert.match(echoed, /hello WebMCP/);
+  const form = text(await call('execute_webmcp_tool', {toolName:'search', input:JSON.stringify({q:'form works'})}));
+  assert.match(form, /form works/);
   const snapshot = text(await call('take_snapshot'));
   const input = snapshot.match(/uid=([^\s]+) textbox/);
   const button = snapshot.match(/uid=([^\s]+) button "Submit"/);

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
+import { runNativeWebMcp, webMcpExpression } from '../client/workspace/webmcp';
 import puppeteer from 'puppeteer-core';
 import { resolveBrowserRuntimeRoot } from '../server/workspace/runtime-path';
 import { WorkspaceCdp } from '../server/workspace/cdp-runtime';
@@ -11,7 +12,7 @@ await new Promise<void>(resolve => http.listen(0, '127.0.0.1', resolve));
 const browser = await puppeteer.launch({
   executablePath: process.env.PASEO_BROWSER_TEST_CHROME ?? join(resolveBrowserRuntimeRoot(process.env.PASEO_HOME ?? join(homedir(), '.paseo')), 'chromium/chrome'),
   headless: true,
-  args: ['--no-sandbox'],
+  args: ['--no-sandbox', '--enable-blink-features=WebMCP,DeclarativeWebMCP'],
 });
 const cdp = new WorkspaceCdp(async () => browser.wsEndpoint());
 try {
@@ -22,6 +23,26 @@ try {
   const { targetInfos } = await cdp.call('cdp_send', { method: 'Target.getTargets' }) as any;
   const targetId = targetInfos.find((target: any) => target.url === page.url()).targetId;
   const call = (name: string, args: object) => cdp.call(name, { ...args, targetId });
+  await page.evaluate(`document.body.insertAdjacentHTML('beforeend',
+    '<form toolname="search" tooldescription="Search"><input name="q"></form>');
+    (document.modelContext ?? navigator.modelContext).registerTool({
+      name:'echo', description:'Echo', inputSchema:{type:'object',properties:{text:{type:'string'}}},
+      execute:async ({text})=>({text})
+    })`);
+  const webMcp = (args: Record<string, unknown>) => runNativeWebMcp(args,
+    (method, params) => call('cdp_send', { method, params }),
+    (method, clear) => call('cdp_events', { method, clear }));
+  const listed = await webMcp({});
+  const echo = listed.tools?.find(tool => tool.name === 'echo');
+  assert.ok(echo?.frameId);
+  assert.ok(listed.tools?.some(tool => tool.name === 'search'));
+  const args = {toolName:'echo', input:{text:'hello WebMCP'}};
+  assert.deepEqual(await webMcp({...args, frameId:echo.frameId}), {status:'Completed',output:args.input});
+  await assert.rejects(webMcp({...args,frameId:'stale'}), /unavailable/);
+  const fallback = await page.evaluate(webMcpExpression(args)) as {output:string};
+  assert.deepEqual(JSON.parse(fallback.output), args.input);
+  await page.evaluate("document.querySelector('form').remove()");
+  assert.ok(!(await webMcp({})).tools?.some(tool => tool.name === 'search'));
   const inspected = await call('browser_inspect', { selector: '#inspect', properties: ['color', 'width'], maxHtmlLength: 10 }) as any;
   assert.equal(inspected.computedStyle.color, 'rgb(255, 0, 0)');
   assert.equal(inspected.rect.width, 120);

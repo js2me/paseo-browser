@@ -1,3 +1,4 @@
+import { runNativeWebMcp, webMcpExpression } from "./webmcp";
 import { normalizeBrowserUrl } from "../../shared/workspace/browser-url";
 import { agentCursorExpression } from "../../shared/native/agent-cursor";
 import { isBrowserAction, runBrowserAction } from "../../shared/browser-actions";
@@ -564,6 +565,7 @@ export function mountNativeGuest(
   if (!document) return null;
   const guest = document.createElement("webview");
   guest.setAttribute("partition", api.profilePartition);
+  guest.setAttribute("blinkfeatures", "WebMCP,DeclarativeWebMCP");
   guest.setAttribute("src", /^https?:\/\//.test(initialUrl) ? initialUrl : "about:blank");
   guest.setAttribute("allowpopups", "");
   guest.style.backgroundColor = "#ffffff";
@@ -789,6 +791,13 @@ export function mountNativeGuest(
       if (command.operation === "reload") {
         guest.reload();
         return state();
+      }
+      if (command.operation === "list_webmcp_tools" || command.operation === "execute_webmcp_tool") {
+        const args = command.operation === "list_webmcp_tools" ? {} : input;
+        if (!api.sendNativeCommand || !api.readNativeEvents)
+          return guest.executeJavaScript(webMcpExpression(args));
+        return runNativeWebMcp(args, cdp, (method, clear) =>
+          api.readNativeEvents!({ browserId, workspaceId, method, clear }));
       }
       if (command.operation === "evaluate")
         return guest.executeJavaScript(String(input.expression));

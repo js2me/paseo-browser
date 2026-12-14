@@ -14,6 +14,8 @@ A native workspace supports eight tabs. Open its panel with the browser button, 
 
 Agents can navigate, read accessibility snapshots, fill forms, upload files, run JavaScript, inspect console and network activity, manage cookies including HttpOnly cookies, and issue guest-scoped Chrome DevTools Protocol commands. Existing agent sessions may need reloading to discover the tools. Codex, Claude Code, Copilot and OpenCode receive the browser adapter by default; settings and the agent label `paseo-browser/enabled=false` can disable it.
 
+On sites that support WebMCP, agents can discover and call site tools and HTML forms with `list_webmcp_tools` and `execute_webmcp_tool`. This requires a compatible Desktop WebView or Chrome 150+ with WebMCP enabled. Calls use the current browser session and can change site data.
+
 After one minute without a panel, remote viewer, controller or browser command, an idle native workspace releases its Chromium tabs. Opening it again restores the tab URLs and selection. Cookies and logins survive; unsaved forms, navigation history and other in-page state do not. The plugin remembers URLs for up to 128 inactive workspaces until it stops.
 
 ## Data and access

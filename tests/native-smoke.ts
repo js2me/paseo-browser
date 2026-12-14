@@ -188,6 +188,16 @@ try {
     return JSON.parse(result.content[0].text);
   };
   await call("native_browser_open", { url: `${url}/fixture` });
+  await call("evaluate_script", { function: `() => {
+    (document.modelContext ?? navigator.modelContext).registerTool({
+      name: "native_echo", description: "Echo", execute: async () => ({message: "native WebMCP works"})
+    });
+  }` });
+  const registry = await call("list_webmcp_tools");
+  const echo = registry.tools.find((tool: { name: string }) => tool.name === "native_echo");
+  assert.ok(echo?.frameId, JSON.stringify(registry));
+  const invoked = await call("execute_webmcp_tool", {toolName: echo.name, frameId: echo.frameId, input: "{}"});
+  assert.match(JSON.stringify(invoked.output), /native WebMCP works/);
   await call("native_browser_cursor", { x: 40, y: 50 });
   assert.equal(await call("evaluate_script", { function: '() => Boolean(window.__paseoAgentCursor?.isConnected)' }), true);
   await call("evaluate_script", { function: `() => {

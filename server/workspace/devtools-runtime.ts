@@ -17,7 +17,7 @@ export class WorkspaceDevtools {
     this.connecting ??= (async () => {
       const transport = new StdioClientTransport({
         command: runtime.nodePath,
-        args: [runtime.entry, `--wsEndpoint=${await this.endpoint()}`, '--no-usage-statistics', '--no-performance-crux', `--filesystemRoot=${this.workspaceRoot}`],
+        args: [runtime.entry, `--wsEndpoint=${await this.endpoint()}`, '--no-usage-statistics', '--no-performance-crux', '--categoryExperimentalWebmcp=true', '--categoryExperimentalThirdParty=true', `--filesystemRoot=${this.workspaceRoot}`],
         env: { ...Object.fromEntries(Object.entries(process.env).filter((e): e is [string, string] => typeof e[1] === 'string')), CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS: '1', CHROME_DEVTOOLS_MCP_NO_CONFIG_DISCOVERY: '1' },
         stderr: 'ignore',
       });

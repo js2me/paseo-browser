@@ -21,6 +21,9 @@ const http = createServer((req, res) => {
   if (req.url === '/cookie-check') { res.end(req.headers.cookie ?? ''); return; }
   res.setHeader('Content-Type', 'text/html');
   res.end(`<!doctype html><title>Workspace fixture</title><label>Name<input></label><button>Submit</button><output></output><script>
+    (document.modelContext ?? navigator.modelContext).registerTool({
+      name:'workspace_echo',description:'Return text',execute:async()=>({message:'workspace WebMCP works'})
+    });
     document.querySelector('button').onclick=()=>{document.querySelector('output').textContent=document.querySelector('input').value; console.log('workspace-click'); fetch('/api');};
   </script>`);
 });
@@ -113,6 +116,8 @@ try {
   const pages = text(await call(devtools, 'list_pages'));
   const match = pages.match(/(?:^|\n)(\d+): Workspace fixture/); assert.ok(match, pages);
   const pageId = Number(match[1]);
+  assert.match(text(await call(devtools, 'list_webmcp_tools', {pageId})), /workspace_echo/);
+  assert.match(text(await call(devtools, 'execute_webmcp_tool', {pageId,toolName:'workspace_echo'})), /workspace WebMCP works/);
   const snapshot = text(await call(devtools, 'take_snapshot', { pageId }));
   const input = snapshot.match(/uid=([^\s]+) textbox/); const button = snapshot.match(/uid=([^\s]+) button "Submit"/); assert.ok(input && button, snapshot);
   await call(devtools, 'fill', { pageId, uid: input[1], value: 'Same browser' });

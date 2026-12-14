@@ -10,7 +10,7 @@ writeFileSync(new URL('./runtime.json', import.meta.url), JSON.stringify({ entry
 const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
 const { StdioClientTransport } = await import('@modelcontextprotocol/sdk/client/stdio.js');
 const client = new Client({ name: 'paseo-browser-prepare', version: '0.2.0' });
-const transport = new StdioClientTransport({ command: process.execPath, args: [entry, '--no-usage-statistics', '--no-performance-crux'], stderr: 'ignore', env: { CHROME_DEVTOOLS_MCP_NO_CONFIG_DISCOVERY: '1', CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS: '1' } });
+const transport = new StdioClientTransport({ command: process.execPath, args: [entry, '--no-usage-statistics', '--no-performance-crux', '--categoryExperimentalWebmcp=true', '--categoryExperimentalThirdParty=true'], stderr: 'ignore', env: { CHROME_DEVTOOLS_MCP_NO_CONFIG_DISCOVERY: '1', CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS: '1' } });
 try {
   await client.connect(transport);
   writeFileSync(new URL('./workspace/devtools-tools.json', import.meta.url), JSON.stringify(await client.listTools(), null, 2) + '\n');

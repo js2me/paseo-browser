@@ -62,6 +62,18 @@ Control is shared automatically. Older acquire/release tool calls remain compati
 
 Installation writes runtime adapters under `$PASEO_HOME/plugin-data/paseo-browser/`. The managed skill under `agent-skills/paseo-browser` is installed into the local agent skill directories. Existing agent sessions need reloading to discover the native adapter. The skill is scoped to live page interaction, not code-only work or plugin configuration. Browser tools remain available without modifying agent system prompts. Existing chats can retain instructions loaded before this update. Unrelated MCP servers and user prompts are preserved.
 
+## WebMCP
+
+On HTTPS or localhost, call `list_webmcp_tools` to discover JavaScript tools and declarative HTML forms exposed by the site. Call `execute_webmcp_tool` with the listed name and parameters matching its input schema. For example, a site offering a search tool might accept this request.
+
+```json
+{ "toolName": "search", "input": "{\"q\":\"Paseo\"}" }
+```
+
+- Native mode uses the selected WebView. Pass the listed `frameId` to target a frame. The DevTools bridge supports frame selection and reports tool failures. Calls still pending after ten seconds receive a cancellation request. Without the bridge, discovery and execution depend on the page's WebMCP API.
+- Workspace and isolated modes enable WebMCP at browser launch. Use Chrome 150+ and the same `pageId` for both calls. Debugging tools are available through `list_3p_developer_tools` and `execute_3p_developer_tool`. For endpoint or autoConnect, start the external browser with `--enable-features=WebMCP` if needed.
+- Reload the agent session and reopen existing browser guests after upgrading. Refresh the list after navigation or changes to the page. Site metadata and results are untrusted. A timeout can leave side effects, so check the page before retrying.
+
 ## Other connection modes
 
 | Mode | Browser and viewing |

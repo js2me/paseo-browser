@@ -372,6 +372,7 @@ export class AgentBrowserRuntime {
       // agent-browser creates the launch page itself. Chromium's default
       // startup window otherwise leaves an additional chrome://newtab page.
       "--no-startup-window",
+      "--enable-features=WebMCP",
       videoExtension ? `--allowlisted-extension-id=${NATIVE_VIDEO_EXTENSION_ID}` : undefined,
     ]
       .filter(Boolean)
