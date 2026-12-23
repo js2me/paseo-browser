@@ -66,6 +66,22 @@ export class NativeDesktopService {
   private stopped = false;
   private presenceTimer: ReturnType<typeof setTimeout> | null = null;
 
+  // All Desktop windows see the same relay. Only the daemon's own Desktop
+  // may open a guest, otherwise the first poll can select another machine's
+  // profile, filesystem and localhost. Share the status probe across panels.
+  private readonly hostChecks = new Map<string, Promise<boolean>>();
+  isLocalHost(serverId: string) {
+    let check = this.hostChecks.get(serverId);
+    if (!check) {
+      check = isLocalNativeBrowserHost(serverId).catch((error) => {
+        this.hostChecks.delete(serverId);
+        throw error;
+      });
+      this.hostChecks.set(serverId, check);
+    }
+    return check;
+  }
+
   constructor(private client: Pick<PluginClientContext, "rpc" | "paseo">) {}
   /** Host remote requests even when this workspace has never been shown on desktop. */
   start() {
@@ -78,7 +94,7 @@ export class NativeDesktopService {
         for (const workspaceId of presence.requestedWorkspaceIds) {
           if (this.workspaces.has(workspaceId) || presence.workspaceIds.includes(workspaceId)) continue;
           serverId ??= (await this.client.paseo.hosts.list()).self.serverId;
-          if (this.stopped) return;
+          if (!(await this.isLocalHost(serverId)) || this.stopped) return;
           if (this.workspaces.has(workspaceId)) continue;
           const detach = this.attach({ serverId, workspaceId }, null, "about:blank", () => {});
           detach();
@@ -102,6 +118,12 @@ export class NativeDesktopService {
     let cancelled = false;
     let detach: (() => void) | undefined;
     void (async () => {
+      const local = await this.isLocalHost(scope.serverId);
+      if (cancelled || this.stopped) return;
+      if (!local) {
+        listener({ ...REMOTE_SNAPSHOT });
+        return;
+      }
       const presence = await this.client.rpc(nativePresenceRpc, {}).catch(() => null);
       if (cancelled || this.stopped) return;
       // This avoids opening a second WebView in the common case. The exchange

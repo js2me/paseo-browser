@@ -3,6 +3,7 @@ import { afterEach, expect, it, vi } from "vitest";
 const { guests } = vi.hoisted(() => ({ guests: [] as any[] }));
 vi.mock("../workspace/web", () => ({
   nativeDesktopBrowserApi: () => ({}),
+  isLocalNativeBrowserHost: async (id: string) => id === "host",
   createNativeBrowserId: () => `guest-${guests.length}`,
   mountNativeGuest: () => {
     const guest = {
@@ -147,4 +148,28 @@ it.each([true, false])("keeps commands and heartbeats running while capture stal
   expect(rpc.mock.calls.length).toBeGreaterThan(20);
   expect(guest.capture).toHaveBeenCalledTimes(1);
   service.dispose();
+});
+
+it("only the daemon's Desktop starts a guest even when a remote Desktop polls first", async () => {
+  vi.useFakeTimers();
+  const rpc = vi.fn(async (contract: {name: string}) => contract.name === "native.presence"
+    ? { workspaceIds: [], requestedWorkspaceIds: ["workspace"] }
+    : { accepted: true, controller: null, streaming: false, commands: [] });
+  const remote = new NativeDesktopService({ paseo: {
+    hosts: { list: async () => ({ self: { serverId: "other" } }) },
+  } as any, rpc: rpc as any });
+  const local = new NativeDesktopService({ paseo, rpc: rpc as any });
+  const mirror = vi.fn();
+  remote.start();
+  remote.attachPanel({ ...scope, serverId: "other" }, panel, "about:blank", mirror);
+  await vi.advanceTimersByTimeAsync(1500);
+  expect(guests).toHaveLength(0);
+  expect(mirror).toHaveBeenCalledWith(expect.objectContaining({ remote: true }));
+  local.start();
+  await vi.advanceTimersByTimeAsync(0);
+  local.attachPanel(scope, panel, "about:blank", () => {});
+  expect(guests).toHaveLength(1);
+  expect(guests[0].present).toHaveBeenLastCalledWith(panel.current);
+  remote.dispose();
+  local.dispose();
 });

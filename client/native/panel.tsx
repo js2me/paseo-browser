@@ -111,7 +111,8 @@ export function NativeBrowserPanel({
         }
         stateRef.current = reply.state;
         setState(reply.state);
-        if (!reply.connected && desktop) {
+        if (!reply.connected && desktop && await service?.isLocalHost(serverId)) {
+          if (stopped) return;
           setConnectionError(null);
           setRemote(false);
           return;
@@ -136,7 +137,7 @@ export function NativeBrowserPanel({
       stopped = true;
       clearTimeout(timer);
     };
-  }, [local, desktop, workspaceId, clientId, watch, active, receive, reset, discardObsoletePending, frameScope]);
+  }, [local, desktop, service, serverId, workspaceId, clientId, watch, active, receive, reset, discardObsoletePending, frameScope]);
   const run = async (
     operation:
       | "navigate"

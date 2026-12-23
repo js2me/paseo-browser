@@ -99,7 +99,7 @@ assert.ok(address && typeof address === "object");
 const url = `http://127.0.0.1:${address.port}`;
 await writeFile(
   join(directory, "preload.cjs"),
-  `const {contextBridge,ipcRenderer}=require('electron');contextBridge.exposeInMainWorld('paseoDesktop',{browser:{profilePartition:'persist:paseo-browser',registerAttachedBrowser:input=>ipcRenderer.invoke('register',input),unregisterWorkspaceBrowser:id=>ipcRenderer.invoke('unregister',id),captureNativeFrame:input=>ipcRenderer.invoke('paseo:browser:native-frame',input),sendNativeCommand:input=>ipcRenderer.invoke('paseo:browser:native-command',input),readNativeEvents:input=>ipcRenderer.invoke('paseo:browser:native-events',input),executeAutomationCommand:(input,context)=>ipcRenderer.invoke('paseo:browser:execute-automation-command',input,context)}});`,
+  `const {contextBridge,ipcRenderer}=require('electron');contextBridge.exposeInMainWorld('paseoDesktop',{invoke:async()=>({serverId:'test'}),browser:{profilePartition:'persist:paseo-browser',registerAttachedBrowser:input=>ipcRenderer.invoke('register',input),unregisterWorkspaceBrowser:id=>ipcRenderer.invoke('unregister',id),captureNativeFrame:input=>ipcRenderer.invoke('paseo:browser:native-frame',input),sendNativeCommand:input=>ipcRenderer.invoke('paseo:browser:native-command',input),readNativeEvents:input=>ipcRenderer.invoke('paseo:browser:native-events',input),executeAutomationCommand:(input,context)=>ipcRenderer.invoke('paseo:browser:execute-automation-command',input,context)}});`,
 );
 const main = `import {app,BrowserWindow,ipcMain,session,webContents} from 'electron';
 import {registerBrowserAutomationIpc} from ${JSON.stringify(join(checkout, "packages/desktop/src/features/browser-automation/ipc.ts"))};

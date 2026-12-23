@@ -3,6 +3,7 @@ import { afterEach, expect, it, vi } from "vitest";
 const { guests } = vi.hoisted(() => ({ guests: [] as any[] }));
 vi.mock("../workspace/web", () => ({
   nativeDesktopBrowserApi: () => ({}),
+  isLocalNativeBrowserHost: async (id: string) => id === "host",
   createNativeBrowserId: () => `guest-${guests.length}`,
   mountNativeGuest: (_node: unknown, _workspace: string, id: string, _error: unknown, url: string) => {
     const guest = {
