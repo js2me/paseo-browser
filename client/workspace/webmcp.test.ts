@@ -1,5 +1,6 @@
+import { runInNewContext } from "node:vm";
 import { afterEach, expect, it, vi } from "vitest";
-import { runNativeWebMcp } from "./webmcp";
+import { runNativeWebMcp, webMcpExpression } from "./webmcp";
 
 afterEach(() => vi.useRealTimers());
 
@@ -38,4 +39,25 @@ it("requests cancellation on timeout without replaying the mutation", async () =
   await check;
   expect(send).toHaveBeenCalledWith("WebMCP.cancelInvocation", { invocationId: "current" });
   expect(send.mock.calls.filter(([method]) => method === "WebMCP.invokeTool")).toHaveLength(1);
+});
+
+it("retries with JSON only when Chromium rejects object arguments before invoking a tool", async () => {
+  const tool = { name: "echo" };
+  const executeTool = vi.fn()
+    .mockRejectedValueOnce(new DOMException("Failed to parse input arguments", "UnknownError"))
+    .mockResolvedValueOnce("ok");
+  const document = { modelContext: { getTools: async () => [tool], executeTool } };
+  const expression = webMcpExpression({ toolName: "echo", input: { text: "hello" } });
+  await expect(runInNewContext(expression, { document, navigator: {}, DOMException }))
+    .resolves.toEqual({ status: "Completed", output: "ok" });
+  expect(executeTool.mock.calls).toEqual([[tool, { text: "hello" }], [tool, '{"text":"hello"}']]);
+});
+
+it("does not replay a tool after it throws", async () => {
+  const executeTool = vi.fn().mockRejectedValue(new DOMException("Tool execution failed", "UnknownError"));
+  const document = { modelContext: { getTools: async () => [{ name: "save" }], executeTool } };
+  const expression = webMcpExpression({ toolName: "save", input: {} });
+  await expect(runInNewContext(expression, { document, navigator: {}, DOMException }))
+    .rejects.toThrow("Tool execution failed");
+  expect(executeTool).toHaveBeenCalledTimes(1);
 });

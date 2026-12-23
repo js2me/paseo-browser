@@ -68,8 +68,18 @@ export function webMcpExpression(args: Params) {
     })) };
     const matches = tools.filter(tool => tool.name === toolName);
     if (matches.length !== 1) throw Error("Missing or ambiguous WebMCP tool. Refresh list_webmcp_tools.");
-    const output = modern ? await context.executeTool(matches[0], input)
-      : await legacy.executeTool(toolName, JSON.stringify(input));
+    const serializedInput = JSON.stringify(input ?? {});
+    if (!modern) return { status: "Completed", output: await legacy.executeTool(toolName, serializedInput) };
+    let output;
+    try {
+      output = await context.executeTool(matches[0], input ?? {});
+    } catch (error) {
+      // Chromium 152–154 only accepts a JSON string. Retry only when Chromium
+      // rejected the arguments before the tool could run.
+      if (!(error instanceof DOMException) || error.name !== "UnknownError" ||
+          error.message !== "Failed to parse input arguments") throw error;
+      output = await context.executeTool(matches[0], serializedInput);
+    }
     return { status: "Completed", output };
   })()`;
 }
