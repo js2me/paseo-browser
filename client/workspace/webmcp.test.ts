@@ -14,7 +14,7 @@ function fixture(frames = ["main"], reply?: Record<string, unknown>) {
          ...(reply ? [{ params: { invocationId: "current", ...reply } }] : [])],
   });
   const run = (frameId?: string) => runNativeWebMcp({ toolName: "echo", frameId, input: {} }, send, read);
-  return { send, run };
+  return { send, read, run };
 }
 
 it("requires a frame for duplicate names and correlates the invocation response", async () => {
@@ -35,7 +35,9 @@ it("requests cancellation on timeout without replaying the mutation", async () =
   vi.useFakeTimers();
   const { run, send } = fixture();
   const check = expect(run()).rejects.toThrow("Outcome unknown");
-  await vi.advanceTimersByTimeAsync(11_000);
+  await vi.advanceTimersByTimeAsync(59_999);
+  expect(send).not.toHaveBeenCalledWith("WebMCP.cancelInvocation", expect.anything());
+  await vi.advanceTimersByTimeAsync(1);
   await check;
   expect(send).toHaveBeenCalledWith("WebMCP.cancelInvocation", { invocationId: "current" });
   expect(send.mock.calls.filter(([method]) => method === "WebMCP.invokeTool")).toHaveLength(1);
@@ -60,4 +62,34 @@ it("does not replay a tool after it throws", async () => {
   await expect(runInNewContext(expression, { document, navigator: {}, DOMException }))
     .rejects.toThrow("Tool execution failed");
   expect(executeTool).toHaveBeenCalledTimes(1);
+});
+
+it.each(["WebMCP.toolsAdded", "WebMCP.toolResponded"])("recovers from two failed %s reads with one invocation", async method => {
+  vi.useFakeTimers();
+  const { send, read } = fixture(["main"], { status: "Completed", output: "ok" });
+  let failures = 0;
+  const result = runNativeWebMcp({ toolName: "echo" }, send, async name => {
+    if (name === method && failures++ < 2) throw Error("bridge busy");
+    return read(name);
+  });
+  await vi.advanceTimersByTimeAsync(750);
+  await expect(result).resolves.toEqual({ status: "Completed", output: "ok" });
+  expect(send.mock.calls.filter(([name]) => name === "WebMCP.invokeTool")).toHaveLength(1);
+});
+
+it("stops after three failed response reads and requests cancellation", async () => {
+  vi.useFakeTimers();
+  const { send, read } = fixture();
+  let attempts = 0;
+  const result = runNativeWebMcp({ toolName: "echo" }, send, async name => {
+    if (name === "WebMCP.toolsAdded") return read(name);
+    attempts++;
+    throw Error("bridge busy");
+  });
+  const check = expect(result).rejects.toThrow(/Outcome unknown.*bridge busy/);
+  await vi.advanceTimersByTimeAsync(750);
+  await check;
+  expect(attempts).toBe(3);
+  expect(send).toHaveBeenCalledWith("WebMCP.cancelInvocation", { invocationId: "current" });
+  expect(send.mock.calls.filter(([name]) => name === "WebMCP.invokeTool")).toHaveLength(1);
 });

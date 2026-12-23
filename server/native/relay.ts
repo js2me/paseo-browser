@@ -1,3 +1,4 @@
+import { desktopTimeoutMs } from "../../shared/native/timeouts";
 import { randomUUID, randomBytes } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import type { NativeCommand, NativeFrame, NativeState } from "../../shared/native/contracts";
@@ -275,7 +276,7 @@ export class NativeRelay {
           workspace.pending.delete(command.id);
           refuse(error);
         }
-      }, 15_000);
+      }, desktopTimeoutMs(operation));
       workspace.pending.set(command.id, {
         command,
         resolve: accept,

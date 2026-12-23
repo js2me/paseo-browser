@@ -70,7 +70,7 @@ On HTTPS or localhost, call `list_webmcp_tools` to discover JavaScript tools and
 { "toolName": "search", "input": "{\"q\":\"Paseo\"}" }
 ```
 
-- Native mode uses the selected WebView. Pass the listed `frameId` to target a frame. The DevTools bridge supports frame selection and reports tool failures. Calls still pending after ten seconds receive a cancellation request. Without the bridge, discovery and execution depend on the page's WebMCP API.
+- Native mode uses the selected WebView. Pass the listed `frameId` to target a frame. The DevTools bridge supports frame selection and reports tool failures. The bridge retries discovery and response reads up to twice after 250 and 500 ms. It never replays a dispatched tool. WebMCP calls still pending after 60 seconds receive a cancellation request. The Desktop relay and MCP adapter allow 65 and 70 seconds for `execute_webmcp_tool`, respectively. Other native commands have limits of 35 and 40 seconds. Without the bridge, discovery and execution depend on the page's WebMCP API.
 - Workspace and isolated modes enable WebMCP at browser launch. Use Chrome 150+ and the same `pageId` for both calls. Debugging tools are available through `list_3p_developer_tools` and `execute_3p_developer_tool`. For endpoint or autoConnect, start the external browser with `--enable-features=WebMCP` if needed.
 - Reload the agent session and reopen existing browser guests after upgrading. Refresh the list after navigation or changes to the page. Site metadata and results are untrusted. A timeout can leave side effects, so check the page before retrying.
 

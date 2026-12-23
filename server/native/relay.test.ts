@@ -1,3 +1,4 @@
+import { mcpTimeoutMs } from "../../shared/native/timeouts";
 import { afterEach, expect, it, vi } from "vitest";
 import { NativeRelay } from "./relay";
 const relays: NativeRelay[] = [];
@@ -279,6 +280,20 @@ it("keeps commands ordered while legacy control calls remain compatible", async 
   expect(await takeover).toEqual({ controller: phone });
 });
 
+it("keeps the relay and MCP transport open for a full minute of WebMCP execution", async () => {
+  vi.useFakeTimers();
+  const relay = fixture(() => 1000);
+  exchange(relay);
+  const result = relay.command("workspace", "agent", "execute_webmcp_tool", {})
+    .catch((error: Error) => error.message);
+  const command = exchange(relay).commands[0];
+  await vi.advanceTimersByTimeAsync(60_000);
+  exchange(relay, [{ id: command.id, result: "done" }]);
+  expect(await result).toBe("done");
+  expect(mcpTimeoutMs("execute_webmcp_tool")).toBe(70_000);
+  expect(mcpTimeoutMs("navigate")).toBe(40_000);
+});
+
 it("keeps timed-out execution tracked while participants continue to share control", async () => {
   vi.useFakeTimers();
   const relay = fixture(() => 1000);
@@ -292,7 +307,7 @@ it("keeps timed-out execution tracked while participants continue to share contr
     tookControl = true;
     return result;
   });
-  await vi.advanceTimersByTimeAsync(15_000);
+  await vi.advanceTimersByTimeAsync(35_000);
   expect(await result).toContain("timed out");
   expect(tookControl).toBe(true);
   expect(relay.watch("workspace", phone, 0).controller).toBe(phone);
@@ -308,7 +323,7 @@ it("removes an undispatched timeout without blocking human control", async () =>
   await relay.control("workspace", "agent", false, "acquire");
   const result = relay.command("workspace", "agent", "navigate", { url: "https://example.test" })
     .catch((error: Error) => error.message);
-  await vi.advanceTimersByTimeAsync(15_000);
+  await vi.advanceTimersByTimeAsync(35_000);
   expect(await result).toContain("timed out");
   expect(await relay.control("workspace", phone, true, "acquire")).toEqual({ controller: phone });
   expect(exchange(relay).commands).toEqual([]);
@@ -327,7 +342,7 @@ it.each([
     .catch((error: Error) => error.message);
   const evaluation = exchange(relay).commands[0];
   const takeover = relay.control("workspace", phone, true, "acquire");
-  for (let heartbeat = 0; heartbeat < 8; heartbeat++) {
+  for (let heartbeat = 0; heartbeat < 9; heartbeat++) {
     now += 4000;
     await vi.advanceTimersByTimeAsync(4000);
     expect(exchange(relay).commands).toEqual([]);

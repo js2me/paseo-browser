@@ -1,3 +1,4 @@
+import { mcpTimeoutMs } from "../../shared/native/timeouts";
 import { NATIVE_BROWSER_AGENT_INSTRUCTIONS } from "../../shared/agent-guidance";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -130,7 +131,7 @@ server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
       value = { url: action.url };
     }
     const abort = new AbortController();
-    const timeout = setTimeout(() => abort.abort(), 20_000);
+    const timeout = setTimeout(() => abort.abort(), mcpTimeoutMs(operation));
     const response = await fetch(url, {
       method: "POST",
       headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },

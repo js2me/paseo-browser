@@ -1,3 +1,4 @@
+import { WEBMCP_RESPONSE_MS } from "../../shared/native/timeouts";
 type Params = Record<string, unknown>;
 type Send = (method: string, params?: Params) => Promise<unknown>;
 type Read = (method: string, clear: boolean) => Promise<unknown>;
@@ -10,16 +11,35 @@ type Reply = {
   output?: unknown;
 };
 
+const retryDelays = [250, 500];
+const wait = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+
 // WebMCP.enable publishes the current registry as events, not in its response.
 // Refresh it on every call so navigation and SPA changes don't leave stale tools.
-export async function runNativeWebMcp(args: Params, send: Send, read: Read) {
+async function discover(send: Send, read: Read) {
   await send("WebMCP.disable");
   await read("WebMCP.toolsAdded", true);
   await send("WebMCP.enable");
+  return await read("WebMCP.toolsAdded", true) as {
+    events: { params: { tools: Tool[] } }[];
+  };
+}
+
+async function discoverWithRetry(send: Send, read: Read) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      // A failed clearing read may have consumed the events. Request a fresh registry.
+      return await discover(send, read);
+    } catch (error) {
+      if (attempt >= retryDelays.length) throw error;
+      await wait(retryDelays[attempt]);
+    }
+  }
+}
+
+export async function runNativeWebMcp(args: Params, send: Send, read: Read) {
   try {
-    const { events } = await read("WebMCP.toolsAdded", true) as {
-      events: { params: { tools: Tool[] } }[];
-    };
+    const { events } = await discoverWithRetry(send, read);
     const tools = events.flatMap(event => event.params.tools)
       .map(({ stackTrace: _, ...tool }) => tool);
     if (!args.toolName) return { tools };
@@ -31,16 +51,29 @@ export async function runNativeWebMcp(args: Params, send: Send, read: Read) {
       frameId: matches[0].frameId, toolName: args.toolName, input: args.input,
     }) as { invocationId: string };
     // Leave other callers' replies intact. The bridge bounds the event buffer.
-    const deadline = Date.now() + 10_000;
+    const deadline = Date.now() + WEBMCP_RESPONSE_MS;
+    let failures = 0;
     do {
-      const { events } = await read("WebMCP.toolResponded", false) as { events: { params: Reply }[] };
+      let batch: { events: { params: Reply }[] };
+      try {
+        batch = await read("WebMCP.toolResponded", false) as typeof batch;
+      } catch (error) {
+        // Poll the same invocation. Reissuing invokeTool could duplicate a mutation.
+        if (failures >= retryDelays.length) {
+          await send("WebMCP.cancelInvocation", { invocationId }).catch(() => {});
+          throw Error(`WebMCP response unavailable. Outcome unknown. Check page state before retrying. ${String(error)}`);
+        }
+        await wait(Math.min(retryDelays[failures++], Math.max(0, deadline - Date.now())));
+        continue;
+      }
+      const { events } = batch;
       const reply = events.find(event => event.params.invocationId === invocationId)?.params;
       if (reply) {
         if (reply.status !== "Completed")
           throw Error(reply.exception?.description ?? reply.errorText ?? `WebMCP: ${reply.status}`);
         return { status: reply.status, output: reply.output };
       }
-      await new Promise(resolve => setTimeout(resolve, 75));
+      await wait(Math.min(75, Math.max(0, deadline - Date.now())));
     } while (Date.now() < deadline);
     await send("WebMCP.cancelInvocation", { invocationId }).catch(() => {});
     throw Error("WebMCP timed out. Outcome unknown. Check page state before retrying.");
