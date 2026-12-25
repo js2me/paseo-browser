@@ -21,9 +21,7 @@ export function contributeNative(server: PluginServerContext) {
   server.handle(nativeControlRpc, (input) =>
     relay.control(input.workspaceId, input.viewerId, true, input.action),
   );
-  server.handle(nativeActionRpc, async (input) => ({
-    result: await relay.command(input.workspaceId, input.viewerId, input.operation, input.input),
-  }));
+  server.handle(nativeActionRpc, (input) => relay.action(input));
   return {
     relay,
     ready,

@@ -1,6 +1,7 @@
 import { runNativeWebMcp, webMcpExpression } from "./webmcp";
 import { normalizeBrowserUrl } from "../../shared/workspace/browser-url";
 import { agentCursorExpression } from "../../shared/native/agent-cursor";
+import { NATIVE_FRAME_TTL_MS } from "../../shared/native/timeouts";
 import { isBrowserAction, runBrowserAction } from "../../shared/browser-actions";
 /**
  * Web-only input and video adapters for the native View's DOM host node. No DOM globals or
@@ -450,7 +451,7 @@ interface NativeGuest {
   style: Record<string, string>;
   getBoundingClientRect(): { width: number; height: number };
   setAttribute(name: string, value: string): void;
-  addEventListener(name: string, listener: () => void): void;
+  addEventListener(name: string, listener: (event: { isMainFrame?: boolean }) => void): void;
   remove(): void;
   getWebContentsId(): number;
   getURL(): string;
@@ -476,7 +477,11 @@ interface NativeGuest {
   focus(): void;
 }
 
-/** Encode a stock desktop's main-process screenshot for remote viewers only. */
+const STILL_INTERVAL_MS = 1000;
+// Probe after the fallback has requested a paint, before the bridge's cached frame expires.
+const BRIDGE_REPOLL_MS = STILL_INTERVAL_MS + 200;
+
+/** Encode a desktop's main-process screenshot for remote viewers only. */
 async function encodeNativeScreenshot(document: unknown, browserId: string, value: unknown) {
   const image = value as {
     browserId?: string; mimeType?: string; dataBase64?: string; width?: number; height?: number;
@@ -578,12 +583,20 @@ export function mountNativeGuest(
   let generation = 0;
   let size = { width: 1280, height: 800 };
   let lastCapture = 0;
-  let lastFrameReceivedAt = 0;
-  let lastStillAttemptAt = -Infinity;
+  let waitingSince: number | null = null;
   let lastDesktopScreenshotAt = -Infinity;
-  let streamRead: Promise<void> | null = null;
-  let streamFrame: { data: string; width: number; height: number; capturedAt: number } | null = null;
+  const streamReads = new Set<number>();
+  let stillRead: Promise<void> | null = null;
+  let nextFrame: { data: string; width: number; height: number; capturedAt: number } | null = null;
+  let stillError: Error | null = null;
   let changedAt = 0;
+  const pageChanged = () => {
+    generation++;
+    changedAt = Date.now() + 50;
+    nextFrame = null;
+    stillError = null;
+    waitingSince = null;
+  };
   const register = async () => {
     try {
       await api.registerAttachedBrowser({
@@ -599,9 +612,9 @@ export function mountNativeGuest(
     }
   };
   guest.addEventListener("dom-ready", () => void register());
-  guest.addEventListener("did-navigate", () => {
-    generation++;
-    changedAt = Date.now() + 50;
+  guest.addEventListener("did-navigate", pageChanged);
+  guest.addEventListener("did-navigate-in-page", (event) => {
+    if (event.isMainFrame) pageChanged();
   });
   let inputEnabled = false;
   let lastBounds = { width: 1280, height: 800 };
@@ -629,10 +642,7 @@ export function mountNativeGuest(
       position();
       const bounds = guest.getBoundingClientRect();
       const next = { width: Math.round(bounds.width), height: Math.round(bounds.height) };
-      if (next.width !== size.width || next.height !== size.height) {
-        generation++;
-        changedAt = Date.now() + 50;
-      }
+      if (next.width !== size.width || next.height !== size.height) pageChanged();
       size = next;
       return {
         browserId,
@@ -704,6 +714,20 @@ export function mountNativeGuest(
       showAgentCursor(x, y, name === "click");
     return result.result;
   };
+  const desktopScreenshot = async (sequence: number) => {
+    const before = generation;
+    lastDesktopScreenshotAt = Date.now();
+    const reply = await api.executeAutomationCommand({
+      type: "browser.automation.execute.request",
+      requestId: `native-broadcast-${browserId}-${sequence}`,
+      workspaceId,
+      command: { command: "screenshot", args: { browserId, fullPage: false } },
+    }, { serverId, uploadRoot: null });
+    if (disposed || before !== generation) return null;
+    if (!reply.ok) throw Error(reply.error?.message ?? "Desktop screenshot failed");
+    const frame = await encodeNativeScreenshot(document, browserId, reply.result);
+    return disposed || before !== generation ? null : frame;
+  };
   return {
     state,
     openDevTools() {
@@ -711,65 +735,59 @@ export function mountNativeGuest(
       guest.openDevTools({ mode: "detach", activate: true });
     },
     async capture(sequence) {
-      if (!ready || disposed) return null;
+      const now = Date.now();
+      if (!ready || disposed || now < changedAt) return null;
       const before = generation;
-      if (!api.captureNativeFrame || !api.sendNativeCommand) {
-        // Stock Paseo already captures its native guest in the main process. This
-        // lower-rate path never replaces the desktop WebView with a stream.
-        const now = Date.now();
-        if (now < changedAt || now - lastDesktopScreenshotAt < 200) return null;
-        lastDesktopScreenshotAt = now;
-        const reply = await api.executeAutomationCommand({
-          type: "browser.automation.execute.request",
-          requestId: `native-broadcast-${browserId}-${sequence}`,
-          workspaceId,
-          command: { command: "screenshot", args: { browserId, fullPage: false } },
-        }, { serverId, uploadRoot: null });
-        if (disposed || before !== generation) return null;
-        if (!reply.ok) throw Error(reply.error?.message ?? "Desktop screenshot failed");
-        const frame = await encodeNativeScreenshot(document, browserId, reply.result);
-        if (disposed || before !== generation) return null;
-        return { ...frame, sequence, generation, browserId };
+      if (!api.captureNativeFrame) {
+        if (now - lastDesktopScreenshotAt < 200) return null;
+        const frame = await desktopScreenshot(sequence);
+        return frame && { ...frame, sequence, generation: before, browserId };
       }
-      if (!streamRead) {
-        streamRead = api.captureNativeFrame({ browserId, workspaceId, notBefore: changedAt }).then(
-          (frame) => { if (!disposed && before === generation) streamFrame = frame; },
-          () => { /* The bounded still capture below can recover from a stalled stream. */ },
-        ).finally(() => { streamRead = null; });
+
+      // The bridge already captures static pages. A second Page.captureScreenshot
+      // via sendNativeCommand queues behind that capture and blocks input too.
+      // A bridge read can be waiting for a still when Chromium delivers a
+      // screencast frame. Only another poll can consume and acknowledge it.
+      const oldest = streamReads.values().next().value;
+      if (oldest === undefined || (streamReads.size === 1 && now - oldest >= BRIDGE_REPOLL_MS)) {
+        streamReads.add(now);
+        void api.captureNativeFrame({ browserId, workspaceId, notBefore: changedAt }).then(
+          (frame) => {
+            if (!disposed && before === generation && frame &&
+              frame.capturedAt > Math.max(changedAt, lastCapture, nextFrame?.capturedAt ?? 0))
+              nextFrame = frame;
+          },
+          () => { /* The independent Desktop screenshot can still provide a frame. */ },
+        ).finally(() => streamReads.delete(now));
         await Promise.resolve();
       }
-      let frame = streamFrame;
       if (disposed || before !== generation) return null;
-      if (!frame || frame.capturedAt <= lastCapture || frame.capturedAt <= changedAt) {
-        // Screencast emits paints, not a periodic video: a still page may never
-        // produce a frame newer than the navigation/resize freshness fence.
-        // Capture through main-process CDP; renderer capturePage is unsafe in Electron.
-        const now = Date.now();
-        if (now < changedAt || now - lastFrameReceivedAt < 1000 || now - lastStillAttemptAt < 1000)
-          return null;
-        lastStillAttemptAt = now;
-        const scale = Math.min(1, 1280 / size.width, 960 / size.height);
-        if (!Number.isFinite(scale) || scale <= 0) return null;
-        const result = await cdp("Page.captureScreenshot", {
-          format: "jpeg",
-          quality: 65,
-          fromSurface: true,
-          captureBeyondViewport: false,
-          clip: { x: 0, y: 0, width: size.width, height: size.height, scale },
-        }) as { data?: unknown };
-        if (disposed || before !== generation) return null;
-        if (typeof result.data !== "string" || !/^[A-Za-z0-9+/=]+$/.test(result.data) || result.data.length > 1_099_900)
-          throw Error("Native still frame is invalid or exceeds the image size limit");
-        frame = {
-          data: `data:image/jpeg;base64,${result.data}`,
-          width: Math.round(size.width * scale),
-          height: Math.round(size.height * scale),
-          capturedAt: Date.now(),
-        };
+      // A read may have completed after the last viewer went away.
+      if (nextFrame && nextFrame.capturedAt + NATIVE_FRAME_TTL_MS <= now) nextFrame = null;
+      if (nextFrame) {
+        const frame = nextFrame;
+        nextFrame = null;
+        lastCapture = frame.capturedAt;
+        waitingSince = now;
+        stillError = null;
+        return { ...frame, sequence, generation, browserId };
       }
-      lastCapture = frame.capturedAt;
-      lastFrameReceivedAt = Date.now();
-      return { ...frame, sequence, generation, browserId };
+
+      waitingSince ??= now;
+      if (!stillRead && now - Math.max(waitingSince, lastDesktopScreenshotAt) >= STILL_INTERVAL_MS) {
+        const previous = lastCapture;
+        const current = () => !disposed && before === generation && lastCapture === previous && !nextFrame;
+        stillRead = desktopScreenshot(sequence).then(
+          (frame) => {
+            if (frame && current()) nextFrame = frame;
+          },
+          (error) => {
+            if (current()) stillError = error instanceof Error ? error : Error(String(error));
+          },
+        ).finally(() => { stillRead = null; });
+      }
+      if (stillError) throw stillError;
+      return null;
     },
     async execute(command, uploadRoot) {
       if (!ready || disposed) throw Error("Native browser is not ready");

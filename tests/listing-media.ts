@@ -27,7 +27,7 @@ const rpc: Record<string, (input: any) => unknown> = {
   'native.exchange': input => relay.exchange(input),
   'native.watch': input => relay.watch(input.workspaceId, input.viewerId, input.afterSequence),
   'native.control': input => relay.control(input.workspaceId, input.viewerId, true, input.action),
-  'native.action': async input => ({ result: await relay.command(input.workspaceId, input.viewerId, input.operation, input.input) }),
+  'native.action': input => relay.action(input),
 };
 const server = createServer(async (req, res) => {
   try {

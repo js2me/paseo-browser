@@ -150,6 +150,35 @@ it.each([true, false])("keeps commands and heartbeats running while capture stal
   service.dispose();
 });
 
+it("recovers the mirror on tab switch even if capture on the previous tab never finished", async () => {
+  vi.useFakeTimers();
+  const commands: any[] = [];
+  const rpc = vi.fn(async (_contract: unknown, _input: any) => ({
+    accepted: true, controller: null, streaming: true, commands: commands.splice(0),
+  }));
+  const service = new NativeDesktopService({ paseo, rpc: rpc as any });
+  service.attach(scope, panel, "about:blank", () => {});
+  const first = guests[0];
+  first.state = () => ({ browserId: "guest-0", url: "https://first.test/", generation: 1 });
+  const blocked = Promise.withResolvers<never>();
+  first.capture.mockReturnValue(blocked.promise);
+  await vi.advanceTimersByTimeAsync(6500);
+  const lastExchange = () => rpc.mock.calls.at(-1)![1];
+  expect(lastExchange().error).toContain("has not sent a frame");
+  commands.push({ id: "new", operation: "tabs.create", input: {} });
+  await vi.advanceTimersByTimeAsync(66);
+  const second = guests[1];
+  second.state = () => ({ browserId: "guest-1", url: "https://second.test/", generation: 1 });
+  second.capture.mockImplementation(async (sequence: number) => ({ browserId: "guest-1", generation: 1, sequence }));
+  await vi.advanceTimersByTimeAsync(150);
+  expect(lastExchange().frame.browserId).toBe("guest-1");
+  expect(first.capture).toHaveBeenCalledOnce();
+  blocked.reject(Error("old tab"));
+  await vi.advanceTimersByTimeAsync(66);
+  expect(lastExchange().error).toBeNull();
+  service.dispose();
+});
+
 it("only the daemon's Desktop starts a guest even when a remote Desktop polls first", async () => {
   vi.useFakeTimers();
   const rpc = vi.fn(async (contract: {name: string}) => contract.name === "native.presence"

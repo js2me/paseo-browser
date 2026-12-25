@@ -1,7 +1,8 @@
-import { desktopTimeoutMs } from "../../shared/native/timeouts";
+import type { RpcInput } from "@getpaseo/plugin";
+import { desktopTimeoutMs, NATIVE_FRAME_TTL_MS, PANEL_ACTION_TIMEOUT_MS } from "../../shared/native/timeouts";
 import { randomUUID, randomBytes } from "node:crypto";
 import { createServer, type Server } from "node:http";
-import type { NativeCommand, NativeFrame, NativeState } from "../../shared/native/contracts";
+import type { nativeActionRpc, NativeCommand, NativeFrame, NativeState } from "../../shared/native/contracts";
 
 type Result = { id: string; result?: unknown; error?: string };
 type Pending = {
@@ -55,6 +56,21 @@ function canUnblock(command: NativeCommand): boolean {
   );
 }
 const CONTROL_TTL = 30_000;
+
+function commandTimeout(source: "panel" | "mcp", dispatched: boolean, connected: boolean) {
+  if (source === "panel") {
+    if (dispatched)
+      return Error("Desktop did not confirm the action. Check the page before trying again.");
+    return Error(connected
+      ? "Desktop is busy. The action was not sent."
+      : "Desktop is disconnected. The action was not sent.");
+  }
+  if (dispatched)
+    return Error("Native browser execution timed out. This does not mean Desktop disconnected: the page may be paused by a dialog, debugger or request interception. Read events and unblock it; do not retry dispatched mutations automatically.");
+  return Error(connected
+    ? "Native browser command timed out in the queue. Desktop is connected; another operation may be waiting for a dialog, debugger or intercepted request."
+    : "Native browser connection timed out. The plugin is running, but no native browser host connected. A Paseo Desktop window must be running and connected to this host. The daemon alone cannot host a native tab.");
+}
 
 export class NativeRelay {
   private workspaces = new Map<string, Workspace>();
@@ -208,7 +224,7 @@ export class NativeRelay {
       frame:
         workspace.frame &&
         workspace.frame.sequence > afterSequence &&
-        workspace.frameReceivedAt + 1500 > this.now()
+        workspace.frameReceivedAt + NATIVE_FRAME_TTL_MS > this.now()
           ? workspace.frame
           : null,
       connected: Boolean(workspace.clientId),
@@ -225,11 +241,21 @@ export class NativeRelay {
     return { controller: workspace.control?.id ?? null };
   }
 
+  async action({ workspaceId, viewerId, operation, input }: RpcInput<typeof nativeActionRpc>) {
+    try {
+      const result = await this.command(workspaceId, viewerId, operation, input, "panel");
+      return { result: result ?? null };
+    } catch (error) {
+      return { result: null, error: error instanceof Error ? error.message : String(error) };
+    }
+  }
+
   async command(
     workspaceId: string,
     id: string,
     operation: string,
     input: Record<string, unknown> = {},
+    source: "panel" | "mcp" = "mcp",
   ) {
     if (this.stopped) throw Error("Native browser relay stopped");
     const workspace = this.workspace(workspaceId);
@@ -264,11 +290,7 @@ export class NativeRelay {
         const pending = workspace.pending.get(command.id);
         if (!pending) return;
         const browserConnected = workspace.clientId && workspace.seenAt + OWNER_TTL >= this.now();
-        const error = Error(pending.dispatched
-          ? "Native browser execution timed out. This does not mean Desktop disconnected: the page may be paused by a dialog, debugger or request interception. Read events and unblock it; do not retry dispatched mutations automatically."
-          : browserConnected
-            ? "Native browser command timed out in the queue. Desktop is connected; another operation may be waiting for a dialog, debugger or intercepted request."
-            : "Native browser connection timed out. The plugin is running, but no native browser host connected. A Paseo Desktop window must be running and connected to this host. The daemon alone cannot host a native tab.");
+        const error = commandTimeout(source, pending.dispatched, Boolean(browserConnected));
         if (pending.dispatched) {
           // The caller's timeout does not end execution on Desktop.
           reject(error);
@@ -276,7 +298,7 @@ export class NativeRelay {
           workspace.pending.delete(command.id);
           refuse(error);
         }
-      }, desktopTimeoutMs(operation));
+      }, source === "panel" ? PANEL_ACTION_TIMEOUT_MS : desktopTimeoutMs(operation));
       workspace.pending.set(command.id, {
         command,
         resolve: accept,

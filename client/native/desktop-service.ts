@@ -248,9 +248,10 @@ export class NativeDesktopService {
       let sequence = 0;
       let streaming = false;
       let results: Array<{ id: string; result?: unknown; error?: string }> = [];
-      let captureTask: Promise<void> | null = null;
+      const capturing = new WeakSet<NativeGuestController>();
       let capturedFrame: NativeFrame | null = null;
       let captureError: string | null = null;
+      let waitingSince: number | null = null;
       let lastActiveAt = Date.now();
       let executing = 0;
       const pump = async () => {
@@ -259,7 +260,14 @@ export class NativeDesktopService {
           presentVisiblePanel(owned);
           const guest = owned.guest;
           guest.inputEnabled(true);
+          const previous = snapshot.state;
           snapshot.state = guest.state();
+          if (!streaming || previous?.browserId !== snapshot.state?.browserId ||
+            previous?.generation !== snapshot.state?.generation) {
+            capturedFrame = null;
+            captureError = null;
+            waitingSince = null;
+          }
           if (snapshot.state)
             snapshot.state.tabs = [...owned.guests].map(([browserId, tab]) => ({
               browserId,
@@ -332,18 +340,27 @@ export class NativeDesktopService {
               (error) => { if (!owned.stopped) results.push({ id: command.id, error: String(error) }); },
             ).finally(() => { executing--; });
           }
-          // A capture can wait for a compositor paint (including on about:blank).
-          // It must never hold command dispatch or the desktop ownership heartbeat.
-          if (streaming && snapshot.state && !captureTask) {
-            const source = owned.guest;
-            captureTask = source.capture(++sequence).then(
-              (frame) => {
-                if (owned.stopped || owned.guest !== source) return;
-                capturedFrame = frame;
-                captureError = null;
-              },
-              (error) => { captureError = String(error).slice(0, 2048); },
-            ).finally(() => { captureTask = null; });
+          // A parked guest can wait indefinitely for paint. Keep heartbeats,
+          // commands and captures of other tabs independent of that wait.
+          if (streaming && snapshot.state && snapshot.state.url !== "about:blank" && guest === owned.guest) {
+            waitingSince ??= Date.now();
+            if (!captureError && Date.now() - waitingSince >= 6000)
+              captureError = "Desktop is connected but has not sent a frame. Retrying capture…";
+            if (!capturing.has(guest)) {
+              const generation = snapshot.state.generation;
+              const current = () => !owned.stopped && owned.guest === guest &&
+                snapshot.state?.generation === generation;
+              capturing.add(guest);
+              void guest.capture(++sequence).then(
+                (frame) => {
+                  if (!frame || !current()) return;
+                  capturedFrame = frame;
+                  captureError = null;
+                  waitingSince = Date.now();
+                },
+                (error) => { if (current()) captureError = String(error).slice(0, 2048); },
+              ).finally(() => capturing.delete(guest));
+            }
           }
         } catch (error) {
           if (!owned.stopped) {

@@ -108,5 +108,5 @@ export const nativeActionRpc = defineRpc({
     ]),
     input: z.record(z.string(), z.unknown()),
   }),
-  output: z.object({ result: z.unknown() }),
+  output: z.object({ result: z.unknown(), error: z.string().optional() }),
 });

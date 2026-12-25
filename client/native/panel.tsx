@@ -152,8 +152,9 @@ export function NativeBrowserPanel({
   ) => {
     try {
       setActionError(null);
-      await action({ workspaceId, viewerId: clientId, operation, input });
-      if (operation === "navigate") setUrl(null);
+      const reply = await action({ workspaceId, viewerId: clientId, operation, input });
+      if (reply.error) setActionError(reply.error);
+      else if (operation === "navigate") setUrl(null);
     } catch (error) {
       setActionError(String(error));
     }

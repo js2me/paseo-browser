@@ -6,7 +6,7 @@ afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
 
 async function fixture(bridge = true) {
   vi.useFakeTimers(); vi.setSystemTime(10_000);
-  const listeners = new Map<string, () => void>();
+  const listeners = new Map<string, (event?: { isMainFrame: boolean }) => void>();
   const captureNativeFrame = vi.fn().mockResolvedValue(null);
   const sendNativeCommand = vi.fn().mockResolvedValue({ data: "c3RpbGw=" });
   const executeAutomationCommand = vi.fn().mockResolvedValue({ ok: true, result: {
@@ -31,7 +31,7 @@ async function fixture(bridge = true) {
   } });
   const guest = {
     style: {}, setAttribute: vi.fn(), remove: vi.fn(),
-    addEventListener: (name: string, listener: () => void) => listeners.set(name, listener),
+    addEventListener: (name: string, listener: (event?: { isMainFrame: boolean }) => void) => listeners.set(name, listener),
     getWebContentsId: () => 42,
     getBoundingClientRect: () => ({ width: 1600, height: 1000 }),
     getURL: () => "https://example.com", getTitle: () => "Static page",
@@ -50,43 +50,109 @@ async function fixture(bridge = true) {
     executeAutomationCommand, canvas, drawImage, fillRect, decode, guest };
 }
 
-it("delivers still pages without a repaint and bounds fallback frequency and dimensions", async () => {
-  const { controller, sendNativeCommand } = await fixture();
-  const frame = await controller.capture(1);
-  expect(frame).toMatchObject({ data: "data:image/jpeg;base64,c3RpbGw=", width: 1280, height: 800, sequence: 1 });
-  expect(sendNativeCommand).toHaveBeenCalledWith(expect.objectContaining({ method: "Page.captureScreenshot", params: expect.objectContaining({ clip: { x: 0, y: 0, width: 1600, height: 1000, scale: 0.8 } }) }));
-  vi.setSystemTime(10_500);
-  expect(await controller.capture(2)).toBeNull();
-  expect(sendNativeCommand).toHaveBeenCalledTimes(1);
-  vi.setSystemTime(11_100);
-  expect(await controller.capture(3)).not.toBeNull();
-  expect(sendNativeCommand).toHaveBeenCalledTimes(2);
+const streamFrame = (capturedAt: number) => ({
+  capturedAt, width: 1280, height: 800, data: "data:image/jpeg;base64,c3RyZWFt",
 });
 
-it("uses fresh screencast frames without screenshot overhead", async () => {
-  const { controller, captureNativeFrame, sendNativeCommand } = await fixture();
-  captureNativeFrame.mockResolvedValue({ capturedAt: 10_100, width: 1280, height: 800, data: "data:image/jpeg;base64,c3RyZWFt" });
+it("uses a fresh screencast frame without also requesting a screenshot", async () => {
+  const { controller, captureNativeFrame, sendNativeCommand, executeAutomationCommand } = await fixture();
+  captureNativeFrame.mockResolvedValue(streamFrame(10_100));
   expect(await controller.capture(1)).toMatchObject({ capturedAt: 10_100 });
+  expect(await controller.capture(2)).toBeNull();
+  expect(sendNativeCommand).not.toHaveBeenCalled();
+  expect(executeAutomationCommand).not.toHaveBeenCalled();
+});
+
+it("captures a quiet page at a bounded size without using the input command queue", async () => {
+  const { controller, sendNativeCommand, executeAutomationCommand } = await fixture();
+  expect(await controller.capture(1)).toBeNull();
+  await vi.advanceTimersByTimeAsync(1000);
+  await controller.capture(2);
+  await vi.advanceTimersByTimeAsync(66);
+  expect(await controller.capture(3)).toMatchObject({
+    data: "data:image/jpeg;base64,c3RvY2s=", width: 1280, height: 800, sequence: 3,
+  });
+  await vi.advanceTimersByTimeAsync(500);
+  expect(await controller.capture(4)).toBeNull();
+  expect(executeAutomationCommand).toHaveBeenCalledOnce();
   expect(sendNativeCommand).not.toHaveBeenCalled();
 });
 
-it("drops screenshots taken across navigation and rejects oversized images", async () => {
-  const { controller, listeners, sendNativeCommand } = await fixture();
-  sendNativeCommand.mockImplementationOnce(async () => { listeners.get("did-navigate")!(); return { data: "b2xk" }; });
-  expect(await controller.capture(1)).toBeNull();
-  vi.setSystemTime(11_200);
-  sendNativeCommand.mockResolvedValue({ data: "A".repeat(1_100_000) });
-  await expect(controller.capture(2)).rejects.toThrow("size limit");
+it("drains painted frames while the bridge still and fallback screenshot are both pending", async () => {
+  const { controller, captureNativeFrame, executeAutomationCommand, sendNativeCommand, decode } = await fixture();
+  captureNativeFrame.mockImplementationOnce(() => new Promise(() => {}));
+  const still = Promise.withResolvers<void>();
+  decode.mockReturnValueOnce(still.promise);
+  await controller.capture(1);
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(await controller.capture(2)).toBeNull();
+  await vi.advanceTimersByTimeAsync(250);
+  captureNativeFrame.mockResolvedValue(streamFrame(Date.now()));
+  expect(await controller.capture(3)).toMatchObject({ sequence: 3, capturedAt: Date.now() });
+  expect(captureNativeFrame).toHaveBeenCalledTimes(2);
+  expect(executeAutomationCommand).toHaveBeenCalledOnce();
+  expect(sendNativeCommand).not.toHaveBeenCalled();
+  still.resolve();
+  await vi.advanceTimersByTimeAsync(66);
+  expect(await controller.capture(4)).toBeNull();
 });
 
-it("falls back to a still while screencast startup is pending, without multiplying stream requests", async () => {
-  const { controller, captureNativeFrame, sendNativeCommand } = await fixture();
+it("bounds outstanding reads on an unresponsive Desktop and still sends input", async () => {
+  const { controller, captureNativeFrame, executeAutomationCommand, sendNativeCommand } = await fixture();
   captureNativeFrame.mockImplementation(() => new Promise(() => {}));
-  expect(await controller.capture(1)).toMatchObject({ sequence: 1 });
-  vi.setSystemTime(11_200);
-  expect(await controller.capture(2)).toMatchObject({ sequence: 2 });
-  expect(captureNativeFrame).toHaveBeenCalledTimes(1);
-  expect(sendNativeCommand).toHaveBeenCalledTimes(2);
+  executeAutomationCommand.mockImplementation(() => new Promise(() => {}));
+  for (let i = 1; i <= 40; i++) {
+    expect(await controller.capture(i)).toBeNull();
+    await vi.advanceTimersByTimeAsync(500);
+  }
+  expect(captureNativeFrame).toHaveBeenCalledTimes(2);
+  expect(executeAutomationCommand).toHaveBeenCalledOnce();
+  await controller.execute({ id: "input", operation: "input", input: {
+    browserId: "browser", generation: controller.state()!.generation, kind: "type", text: "ok",
+  } });
+  expect(sendNativeCommand).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ method: "Input.insertText" }));
+});
+
+it("does not send an old cached frame to a returning viewer", async () => {
+  const { controller, captureNativeFrame } = await fixture();
+  const pending = Promise.withResolvers<ReturnType<typeof streamFrame>>();
+  captureNativeFrame.mockReturnValueOnce(pending.promise);
+  await controller.capture(1);
+  pending.resolve(streamFrame(Date.now()));
+  await vi.advanceTimersByTimeAsync(15_000);
+  expect(await controller.capture(2)).toBeNull();
+});
+
+it("rejects captures and taps from before a top-level fragment navigation", async () => {
+  const { controller, listeners, captureNativeFrame, sendNativeCommand } = await fixture();
+  const before = controller.state()!.generation;
+  const pending = Promise.withResolvers<ReturnType<typeof streamFrame>>();
+  captureNativeFrame.mockReturnValueOnce(pending.promise);
+  await controller.capture(1);
+  listeners.get("did-navigate-in-page")!({ isMainFrame: false });
+  expect(controller.state()?.generation).toBe(before);
+  listeners.get("did-navigate-in-page")!({ isMainFrame: true });
+  expect(controller.state()?.generation).toBe(before + 1);
+  pending.resolve(streamFrame(Date.now() + 100));
+  await vi.advanceTimersByTimeAsync(120);
+  expect(await controller.capture(2)).toBeNull();
+  await expect(controller.execute({ id: "stale", operation: "input",
+    input: { browserId: "browser", generation: before, kind: "tap", x: 2, y: 5 },
+  })).rejects.toThrow("Page changed");
+  expect(sendNativeCommand).not.toHaveBeenCalled();
+});
+
+it("reports oversized fallback images and clears the error on stream recovery", async () => {
+  const { controller, captureNativeFrame, canvas } = await fixture();
+  canvas.toDataURL.mockReturnValueOnce("data:image/jpeg;base64," + "A".repeat(1_100_000));
+  await controller.capture(1);
+  await vi.advanceTimersByTimeAsync(1000);
+  await controller.capture(2);
+  await vi.advanceTimersByTimeAsync(66);
+  await expect(controller.capture(3)).rejects.toThrow("size limit");
+  await vi.advanceTimersByTimeAsync(66);
+  captureNativeFrame.mockResolvedValue(streamFrame(Date.now()));
+  expect(await controller.capture(4)).toMatchObject({ capturedAt: Date.now() });
 });
 
 it("sends the registered host with each native automation request", async () => {

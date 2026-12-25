@@ -122,3 +122,13 @@ it("enables Go directly and keeps navigation errors visible during healthy polli
   expect(alert()).toContain("Navigation failed");
   expect(fixture.action).toHaveBeenCalledTimes(1);
 });
+
+it("keeps the requested address and displays a relay timeout without resending navigation", async () => {
+  const url = "https://example.test/#photos";
+  address().onChangeText(url); render();
+  fixture.action.mockResolvedValueOnce({ result: null, error: "Desktop is busy. The action was not sent." });
+  go().onPress(); await tick(500);
+  expect(address().value).toBe(url);
+  expect(alert()).toBe("Desktop is busy. The action was not sent.");
+  expect(fixture.action).toHaveBeenCalledOnce();
+});

@@ -1,4 +1,5 @@
-import { mcpTimeoutMs } from "../../shared/native/timeouts";
+import { mcpTimeoutMs, PANEL_ACTION_TIMEOUT_MS } from "../../shared/native/timeouts";
+import { nativeActionRpc } from "../../shared/native/contracts";
 import { afterEach, expect, it, vi } from "vitest";
 import { NativeRelay } from "./relay";
 const relays: NativeRelay[] = [];
@@ -292,6 +293,41 @@ it("keeps the relay and MCP transport open for a full minute of WebMCP execution
   expect(await result).toBe("done");
   expect(mcpTimeoutMs("execute_webmcp_tool")).toBe(70_000);
   expect(mcpTimeoutMs("navigate")).toBe(40_000);
+});
+
+it("expires queued panel input before the daemon RPC deadline without expiring the agent command", async () => {
+  vi.useFakeTimers();
+  const relay = fixture(() => 1000);
+  exchange(relay);
+  const agent = relay.command("workspace", "agent", "evaluate");
+  const command = exchange(relay).commands[0];
+  const action = relay.action({
+    workspaceId: "workspace", viewerId: phone, operation: "input", input: { kind: "key", key: "Enter" },
+  });
+  expect(PANEL_ACTION_TIMEOUT_MS).toBeLessThan(30_000);
+  await vi.advanceTimersByTimeAsync(PANEL_ACTION_TIMEOUT_MS);
+  expect(nativeActionRpc.output.parse(await action).error).toMatch(/busy.*not sent/);
+  const reply = exchange(relay, [{ id: command.id, result: 42 }]);
+  expect(reply.commands).toEqual([]);
+  expect(await agent).toBe(42);
+});
+
+it("reports unconfirmed panel actions and waits for late completion without replaying them", async () => {
+  vi.useFakeTimers();
+  const relay = fixture(() => 1000);
+  exchange(relay);
+  const action = relay.action({
+    workspaceId: "workspace", viewerId: phone, operation: "navigate", input: { url: state.url },
+  });
+  const command = exchange(relay).commands[0];
+  await vi.advanceTimersByTimeAsync(PANEL_ACTION_TIMEOUT_MS);
+  expect((await action).error).toContain("did not confirm");
+  const next = relay.action({ workspaceId: "workspace", viewerId: phone, operation: "reload", input: {} });
+  expect(exchange(relay).commands).toEqual([]);
+  const reply = exchange(relay, [{ id: command.id, result: state }]);
+  expect(reply.commands.map((item) => item.operation)).toEqual(["reload"]);
+  exchange(relay, [{ id: reply.commands[0].id, result: state }]);
+  expect(await next).toEqual({ result: state });
 });
 
 it("keeps timed-out execution tracked while participants continue to share control", async () => {
