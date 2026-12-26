@@ -6,6 +6,8 @@ Native Chromium in Paseo Desktop, with a live broadcast of the same browser sess
 
 ![Native desktop browser with DevTools control](assets/native-desktop.png)
 
+[Make a one-time donation on Boosty](https://boosty.to/js2me/donate)
+
 ## Install
 
 Install from the official catalog on your Paseo daemon:
