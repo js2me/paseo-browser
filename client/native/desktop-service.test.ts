@@ -82,6 +82,84 @@ it("presents the same guest in the visible panel across retained chat switches",
   service.dispose();
 });
 
+it("samples each tab once per heartbeat and updates the panel only when its state changes", async () => {
+  vi.useFakeTimers();
+  const commands: any[] = [];
+  const rpc = vi.fn(async () => ({
+    accepted: true, controller: null, streaming: true, commands: commands.splice(0),
+  }));
+  const service = new NativeDesktopService({ paseo, rpc: rpc as any });
+  const listener = vi.fn();
+  service.attach(scope, panel, "about:blank", listener);
+  commands.push({ id: "new", operation: "tabs.create", input: {} });
+  await vi.advanceTimersByTimeAsync(200);
+  const first = vi.spyOn(guests[0], "state");
+  const second = vi.spyOn(guests[1], "state");
+  listener.mockClear();
+  rpc.mockClear();
+  await vi.advanceTimersByTimeAsync(660);
+  expect(rpc).toHaveBeenCalledTimes(10);
+  expect(first).toHaveBeenCalledTimes(10);
+  expect(second).toHaveBeenCalledTimes(10);
+  expect(listener).not.toHaveBeenCalled();
+  first.mockReturnValue({ browserId: "guest-0", url: "https://example.test/", title: "Signed in" });
+  await vi.advanceTimersByTimeAsync(132);
+  expect(listener).toHaveBeenCalledOnce();
+  expect(listener.mock.calls[0][0].state.tabs[0].title).toBe("Signed in");
+  second.mockReturnValue({ browserId: "guest-1", url: "about:blank", canGoBack: true });
+  await vi.advanceTimersByTimeAsync(66);
+  expect(listener).toHaveBeenCalledTimes(2);
+  expect(listener.mock.calls[1][0].state.canGoBack).toBe(true);
+  service.dispose();
+});
+
+it("identifies an unready selected tab so the agent can switch back", async () => {
+  vi.useFakeTimers();
+  const commands: any[] = [];
+  const results: any[] = [];
+  const rpc = vi.fn(async (_contract, input) => {
+    results.push(...input.results);
+    return { accepted: true, controller: null, streaming: true, commands: commands.splice(0) };
+  });
+  const service = new NativeDesktopService({ paseo, rpc: rpc as any });
+  service.attach(scope, panel, "about:blank", () => {});
+  commands.push({ id: "new", operation: "tabs.create", input: {} });
+  await vi.advanceTimersByTimeAsync(66);
+  guests[1].state = () => null;
+  commands.push({ id: "list", operation: "tabs.list", input: {} });
+  await vi.advanceTimersByTimeAsync(132);
+  expect(results.find(({ id }) => id === "list").result).toMatchObject({
+    selected: "guest-1", tabs: [{ browserId: "guest-0" }, { browserId: "guest-1" }],
+  });
+  service.dispose();
+});
+
+it("never uploads to the replacement tab after an asynchronous workspace lookup", async () => {
+  vi.useFakeTimers();
+  const lookup = Promise.withResolvers<{ workspaceDirectory: string }>();
+  const commands: any[] = [];
+  const results: any[] = [];
+  const rpc = vi.fn(async (_contract, input) => {
+    results.push(...input.results);
+    return { accepted: true, controller: null, streaming: true, commands: commands.splice(0) };
+  });
+  const service = new NativeDesktopService({
+    paseo: { ...paseo, workspaces: { ref: () => ({ refresh: () => lookup.promise }) } },
+    rpc: rpc as any,
+  });
+  service.attach(scope, panel, "about:blank", () => {});
+  commands.push({ id: "file", operation: "automation", input: { name: "upload" } });
+  await vi.advanceTimersByTimeAsync(66);
+  commands.push({ id: "new", operation: "tabs.create", input: {} });
+  await vi.advanceTimersByTimeAsync(66);
+  guests[1].execute = vi.fn().mockResolvedValue({});
+  lookup.resolve({ workspaceDirectory: "/example" });
+  await vi.advanceTimersByTimeAsync(132);
+  expect(guests[1].execute).not.toHaveBeenCalled();
+  expect(results.find(({ id }) => id === "file").error).toMatch(/tab changed/i);
+  service.dispose();
+});
+
 it("opens DevTools on the selected tab without requiring exclusive control", async () => {
   vi.useFakeTimers();
   let controller: string | null = null;

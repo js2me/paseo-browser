@@ -6,7 +6,8 @@ afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
 
 async function fixture(bridge = true) {
   vi.useFakeTimers(); vi.setSystemTime(10_000);
-  const listeners = new Map<string, (event?: { isMainFrame: boolean }) => void>();
+  type GuestEvent = { isMainFrame?: boolean; url?: string; title?: string };
+  const listeners = new Map<string, (event?: GuestEvent) => void>();
   const captureNativeFrame = vi.fn().mockResolvedValue(null);
   const sendNativeCommand = vi.fn().mockResolvedValue({ data: "c3RpbGw=" });
   const executeAutomationCommand = vi.fn().mockResolvedValue({ ok: true, result: {
@@ -31,11 +32,11 @@ async function fixture(bridge = true) {
   } });
   const guest = {
     style: {}, setAttribute: vi.fn(), remove: vi.fn(),
-    addEventListener: (name: string, listener: (event?: { isMainFrame: boolean }) => void) => listeners.set(name, listener),
+    addEventListener: (name: string, listener: (event?: GuestEvent) => void) => listeners.set(name, listener),
     getWebContentsId: () => 42,
     getBoundingClientRect: () => ({ width: 1600, height: 1000 }),
-    getURL: () => "https://example.com", getTitle: () => "Static page",
-    canGoBack: () => false, canGoForward: () => false,
+    getURL: vi.fn(() => "https://example.com"), getTitle: vi.fn(() => "Static page"),
+    canGoBack: vi.fn(() => false), canGoForward: vi.fn(() => false),
     loadURL: vi.fn().mockResolvedValue(undefined),
     focus: vi.fn(), sendInputEvent: vi.fn(), insertText: vi.fn().mockResolvedValue(undefined),
   };
@@ -44,7 +45,11 @@ async function fixture(bridge = true) {
       body: { appendChild: vi.fn() } },
     getBoundingClientRect: () => ({ left: 0, top: 0, width: 1600, height: 1000 }),
   }, { serverId: "host", workspaceId: "workspace" }, "browser", vi.fn())!;
-  listeners.get("dom-ready")!(); await Promise.resolve(); controller.state();
+  listeners.get("did-navigate")!({ url: "https://example.com/" });
+  listeners.get("dom-ready")!();
+  await vi.advanceTimersByTimeAsync(0);
+  executeAutomationCommand.mockClear();
+  controller.state();
   vi.setSystemTime(10_100);
   return { controller, listeners, captureNativeFrame, sendNativeCommand,
     executeAutomationCommand, canvas, drawImage, fillRect, decode, guest };
@@ -52,6 +57,53 @@ async function fixture(bridge = true) {
 
 const streamFrame = (capturedAt: number) => ({
   capturedAt, width: 1280, height: 800, data: "data:image/jpeg;base64,c3RyZWFt",
+});
+
+it("keeps reading tab state without synchronous Electron calls while sign-in redirects", async () => {
+  const { controller, listeners, guest, executeAutomationCommand } = await fixture();
+  const history = Promise.withResolvers<unknown>();
+  executeAutomationCommand.mockReturnValueOnce(history.promise);
+  listeners.get("did-navigate")!({ url: "https://example.com/return" });
+  listeners.get("dom-ready")!();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(executeAutomationCommand).toHaveBeenCalledWith(expect.objectContaining({
+    command: { command: "list_tabs", args: {} },
+  }), { serverId: "host", uploadRoot: null });
+  const url = "https://example.com/account";
+  listeners.get("did-navigate-in-page")!({ isMainFrame: true, url });
+  listeners.get("page-title-updated")!({ title: "Signed in" });
+  for (let i = 0; i < 60; i++)
+    expect(controller.state()).toMatchObject({ url, title: "Signed in" });
+  expect(executeAutomationCommand).toHaveBeenCalledOnce();
+  executeAutomationCommand.mockResolvedValueOnce({ok: true, result: { tabs: [
+    { browserId: "other", url, canGoForward: true },
+    { browserId: "browser", url, canGoBack: true, title: "Older title" },
+  ]}});
+  history.resolve({ok: true, result: { tabs: [
+    { browserId: "browser", url: "https://example.com/return", canGoForward: true },
+  ]}});
+  await vi.advanceTimersByTimeAsync(0);
+  expect(controller.state()).toMatchObject({ url, title: "Signed in", canGoBack: true, canGoForward: false });
+  for (const read of [guest.getURL,guest.getTitle,guest.canGoBack,guest.canGoForward])
+    expect(read).not.toHaveBeenCalled();
+});
+
+it("lets the bridge refresh its cached still before requesting a second full-size capture", async () => {
+  const { controller, captureNativeFrame, executeAutomationCommand } = await fixture();
+  captureNativeFrame.mockResolvedValue(streamFrame(Date.now()));
+  expect(await controller.capture(1)).not.toBeNull();
+  await vi.advanceTimersByTimeAsync(1100);
+  expect(await controller.capture(2)).toBeNull();
+  await vi.advanceTimersByTimeAsync(450);
+  const still = Promise.withResolvers<ReturnType<typeof streamFrame>>();
+  captureNativeFrame.mockReturnValueOnce(still.promise);
+  await controller.capture(3);
+  await vi.advanceTimersByTimeAsync(400);
+  await controller.capture(4);
+  still.resolve(streamFrame(Date.now()));
+  await vi.advanceTimersByTimeAsync(66);
+  expect(await controller.capture(5)).toMatchObject({ data: streamFrame(0).data });
+  expect(executeAutomationCommand).not.toHaveBeenCalled();
 });
 
 it("uses a fresh screencast frame without also requesting a screenshot", async () => {
@@ -76,6 +128,63 @@ it("captures a quiet page at a bounded size without using the input command queu
   expect(await controller.capture(4)).toBeNull();
   expect(executeAutomationCommand).toHaveBeenCalledOnce();
   expect(sendNativeCommand).not.toHaveBeenCalled();
+});
+
+it("resizes a visible HiDPI guest before encoding a fallback screenshot", async () => {
+  const { controller, guest, executeAutomationCommand, sendNativeCommand } = await fixture();
+  const toDataURL = vi.fn(() => "data:image/png;base64,cG5n");
+  const resize = vi.fn(() => ({ toDataURL }));
+  const capturePage = vi.fn().mockResolvedValue({ getSize: () => ({ width: 3200, height: 2000 }), resize });
+  Object.assign(guest, { capturePage });
+  await controller.capture(1);
+  await vi.advanceTimersByTimeAsync(1000);
+  await controller.capture(2);
+  await vi.advanceTimersByTimeAsync(66);
+  expect(await controller.capture(3)).toMatchObject({ width: 1280, height: 800, browserId: "browser" });
+  expect(capturePage).toHaveBeenCalledOnce();
+  expect(resize).toHaveBeenCalledWith(expect.objectContaining({ width: 1280, height: 800 }));
+  expect(toDataURL).toHaveBeenCalledOnce();
+  expect(executeAutomationCommand).not.toHaveBeenCalled();
+  expect(sendNativeCommand).not.toHaveBeenCalled();
+});
+
+it("keeps the painted Desktop fallback for parked or unresponsive surfaces", async () => {
+  const { controller, guest, executeAutomationCommand } = await fixture();
+  const capturePage = vi.fn(() => new Promise(() => {}));
+  Object.assign(guest, { capturePage });
+  await controller.capture(1);
+  await vi.advanceTimersByTimeAsync(1000);
+  await controller.capture(2);
+  await vi.advanceTimersByTimeAsync(1100);
+  expect(await controller.capture(3)).toMatchObject({ browserId: "browser" });
+  await vi.advanceTimersByTimeAsync(1100);
+  await controller.capture(4);
+  await vi.advanceTimersByTimeAsync(66);
+  expect(await controller.capture(5)).toMatchObject({ browserId: "browser" });
+  expect(capturePage).toHaveBeenCalledOnce();
+  expect(executeAutomationCommand).toHaveBeenCalledTimes(2);
+  controller.present(null);
+  await vi.advanceTimersByTimeAsync(1100);
+  await controller.capture(6);
+  expect(executeAutomationCommand).toHaveBeenCalledTimes(3);
+});
+
+it("drops a late surface capture when a redirect has replaced the page", async () => {
+  const { controller, guest, listeners, executeAutomationCommand } = await fixture();
+  const surface = Promise.withResolvers<unknown>();
+  const capturePage = vi.fn(() => surface.promise);
+  Object.assign(guest, { capturePage });
+  await controller.capture(1);
+  await vi.advanceTimersByTimeAsync(1000);
+  await controller.capture(2);
+  expect(capturePage).toHaveBeenCalledOnce();
+  listeners.get("did-navigate")!({ url: "https://example.com/account" });
+  const toDataURL = vi.fn();
+  surface.resolve({ getSize: () => ({ width: 800, height: 600 }), toDataURL });
+  await vi.advanceTimersByTimeAsync(100);
+  expect(await controller.capture(3)).toBeNull();
+  expect(toDataURL).not.toHaveBeenCalled();
+  expect(executeAutomationCommand).not.toHaveBeenCalled();
 });
 
 it("drains painted frames while the bridge still and fallback screenshot are both pending", async () => {

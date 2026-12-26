@@ -79,6 +79,23 @@ it.each(["panel", "viewer", "controller", "command"])("retains a workspace with 
   expect(rpc.mock.calls.some(([contract]) => contract.name === "native.release")).toBe(false);
 });
 
+it("can release the workspace after closing a tab whose command never settles", async () => {
+  const { service, rpc, state } = fixture();
+  const detach = service.attach(scope, panel, "https://example.test/", () => {});
+  await vi.advanceTimersByTimeAsync(0);
+  guests[0].execute.mockImplementation(() => new Promise(() => {}));
+  state.commands.push({ id: "stalled", operation: "evaluate", input: {} });
+  await vi.advanceTimersByTimeAsync(300);
+  expect(guests[0].execute).toHaveBeenCalledOnce();
+  state.commands.push({ id: "close", operation: "tabs.close", input: {} });
+  await vi.advanceTimersByTimeAsync(300);
+  expect(guests[0].dispose).toHaveBeenCalledOnce();
+  detach();
+  await vi.advanceTimersByTimeAsync(62_000);
+  expect(rpc.mock.calls.some(([contract]) => contract.name === "native.release")).toBe(true);
+  expect(guests[1].dispose).toHaveBeenCalledOnce();
+});
+
 it("respects relay refusal when remote work arrives during idle collection", async () => {
   const { service, rpc } = fixture();
   const implementation = rpc.getMockImplementation()!;
@@ -118,6 +135,14 @@ it("restores a suspended workspace for a remote request without mounting a panel
   expect(guests).toHaveLength(2);
   expect(guests[1].state()).toEqual({ browserId: "guest-0", url: "https://example.test/" });
   expect(guests[1].present).toHaveBeenLastCalledWith(null);
+});
+
+it("does not replay sign-in results when restoring an idle tab", async () => {
+  const { service } = fixture();
+  service.attach(scope, panel, "https://example.test/return?code=example", () => {})();
+  await vi.advanceTimersByTimeAsync(62_000);
+  service.attach(scope, panel, "about:blank", () => {});
+  expect(guests[1].state().url).toBe("about:blank");
 });
 
 it("ignores a late exchange reply after the service has stopped", async () => {

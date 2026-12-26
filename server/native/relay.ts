@@ -11,6 +11,8 @@ type Pending = {
   reject(error: Error): void;
   timer: ReturnType<typeof setTimeout>;
   dispatched: boolean;
+  browserId?: string;
+  timedOut?: boolean;
   owner: string;
   settled: Promise<void>;
 };
@@ -55,6 +57,21 @@ function canUnblock(command: NativeCommand): boolean {
       CDP_UNBLOCKERS.has(command.input.method))
   );
 }
+function changesTab(operation: string) {
+  return operation === "tabs.create" || operation === "tabs.select" || operation === "tabs.close";
+}
+
+function blocksSelectedTab(pending: Pending, state: NativeState | null) {
+  if (!pending.dispatched || pending.command.operation === "tabs.list") return false;
+  return !pending.timedOut || !state || !pending.browserId || pending.browserId === state.browserId;
+}
+
+function stalledTab(workspace: Workspace) {
+  return [...workspace.pending.values()].some((pending) =>
+    pending.timedOut && blocksSelectedTab(pending, workspace.state));
+}
+
+const UNCONFIRMED_TAB = "A command timed out on this tab and may still finish. Check for a dialog or debugger pause, or switch to another tab. Do not repeat the action automatically.";
 const CONTROL_TTL = 30_000;
 
 function commandTimeout(source: "panel" | "mcp", dispatched: boolean, connected: boolean) {
@@ -195,16 +212,39 @@ export class NativeRelay {
       else pending.resolve(result.result);
     }
     const commands: NativeCommand[] = [];
-    // Keep input ordered, but permit event reads and replies that unblock paused JavaScript.
-    const inFlight = [...workspace.pending.values()].some((p) => p.dispatched);
-    if (input.state) {
-      for (const next of workspace.pending.values()) {
-        const unblocker = canUnblock(next.command);
-        if (next.dispatched || (inFlight && !unblocker)) continue;
-        next.dispatched = true;
-        commands.push(next.command);
-        break;
+    const tabs = input.state?.tabs;
+    if (tabs) {
+      for (const [id, pending] of workspace.pending) {
+        if (pending.timedOut && pending.browserId && !tabs.some((tab) => tab.browserId === pending.browserId)) {
+          workspace.pending.delete(id);
+          pending.reject(Error("Tab closed before Desktop confirmed the command."));
+        }
       }
+    }
+    // Tab management runs in the host, even when the guest never reaches
+    // dom-ready. Keep an unconfirmed mutation fenced to its original tab.
+    const blockers = [...workspace.pending.values()].filter((p) => blocksSelectedTab(p, input.state));
+    const skipped: Pending[] = [];
+    for (const next of workspace.pending.values()) {
+      if (next.dispatched) continue;
+      const operation = next.command.operation;
+      if (changesTab(operation)) {
+        if (blockers.some((p) => !p.timedOut)) continue;
+        // A recovery switch must never redirect queued input to a different tab.
+        for (const stale of skipped) {
+          clearTimeout(stale.timer);
+          workspace.pending.delete(stale.command.id);
+          stale.reject(Error("Switching tabs. The queued action was not sent."));
+        }
+      } else if (operation !== "tabs.list" && (!input.state ||
+        (blockers.length && !canUnblock(next.command)))) {
+        skipped.push(next);
+        continue;
+      }
+      next.dispatched = true;
+      next.browserId = input.state?.browserId;
+      commands.push(next.command);
+      break;
     }
     for (const [id, until] of workspace.viewers)
       if (until < this.now()) workspace.viewers.delete(id);
@@ -229,7 +269,7 @@ export class NativeRelay {
           : null,
       connected: Boolean(workspace.clientId),
       controller: workspace.control?.id ?? null,
-      error: workspace.error,
+      error: stalledTab(workspace) ? UNCONFIRMED_TAB : workspace.error,
     };
   }
   async control(workspaceId: string, id: string, human: boolean, action: "acquire" | "release") {
@@ -259,12 +299,16 @@ export class NativeRelay {
   ) {
     if (this.stopped) throw Error("Native browser relay stopped");
     const workspace = this.workspace(workspaceId);
-    if (operation === "status")
+    if (operation === "status") {
+      const error = stalledTab(workspace) ? UNCONFIRMED_TAB :
+        workspace.clientId && !workspace.state ? "Desktop is connected but the tab is not ready. Check shared_browser_tabs." : null;
       return {
         state: workspace.state,
         connected: Boolean(workspace.clientId),
         controller: workspace.control?.id ?? null,
+        ...(error ? { error } : {}),
       };
+    }
     if (operation === "cursor" && input.browserId === undefined && input.generation === undefined) {
       const page = workspace.state;
       if (!page) throw Error("No native page is ready. Open a page with native_browser_open first.");
@@ -291,8 +335,9 @@ export class NativeRelay {
         if (!pending) return;
         const browserConnected = workspace.clientId && workspace.seenAt + OWNER_TTL >= this.now();
         const error = commandTimeout(source, pending.dispatched, Boolean(browserConnected));
-        if (pending.dispatched) {
+        if (pending.dispatched && operation !== "tabs.list") {
           // The caller's timeout does not end execution on Desktop.
+          pending.timedOut = true;
           reject(error);
         } else {
           workspace.pending.delete(command.id);

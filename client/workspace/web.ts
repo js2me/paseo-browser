@@ -451,26 +451,19 @@ interface NativeGuest {
   style: Record<string, string>;
   getBoundingClientRect(): { width: number; height: number };
   setAttribute(name: string, value: string): void;
-  addEventListener(name: string, listener: (event: { isMainFrame?: boolean }) => void): void;
+  addEventListener(name: string, listener: (event: { isMainFrame?: boolean; url?: string; title?: string }) => void): void;
   remove(): void;
   getWebContentsId(): number;
-  getURL(): string;
-  getTitle(): string;
-  canGoBack(): boolean;
-  canGoForward(): boolean;
   loadURL(url: string): Promise<void>;
   goBack(): void;
   goForward(): void;
   reload(): void;
   openDevTools(options: { mode: "detach"; activate: boolean }): void;
   executeJavaScript(code: string): Promise<unknown>;
-  capturePage(): Promise<{
+  capturePage?(): Promise<{
     getSize(): { width: number; height: number };
-    toJPEG(quality: number): Uint8Array;
-    resize(size: { width: number }): {
-      getSize(): { width: number; height: number };
-      toJPEG(quality: number): Uint8Array;
-    };
+    toDataURL(): string;
+    resize(size: { width: number; height: number; quality: "good" }): { toDataURL(): string };
   }>;
   sendInputEvent(input: Record<string, unknown>): void;
   insertText(text: string): Promise<void>;
@@ -481,14 +474,17 @@ const STILL_INTERVAL_MS = 1000;
 // Probe after the fallback has requested a paint, before the bridge's cached frame expires.
 const BRIDGE_REPOLL_MS = STILL_INTERVAL_MS + 200;
 
-/** Encode a desktop's main-process screenshot for remote viewers only. */
-async function encodeNativeScreenshot(document: unknown, browserId: string, value: unknown) {
-  const image = value as {
-    browserId?: string; mimeType?: string; dataBase64?: string; width?: number; height?: number;
-  } | null;
-  if (!image || image.browserId !== browserId || image.mimeType !== "image/png" ||
-    typeof image.dataBase64 !== "string" || image.dataBase64.length > 32_000_000 ||
-    !/^[A-Za-z0-9+/=]+$/.test(image.dataBase64))
+function mirrorSize(width: number, height: number) {
+  if (!Number.isFinite(width) || !Number.isFinite(height) ||
+    width <= 0 || height <= 0 || width * height > 64_000_000)
+    throw Error("Desktop screenshot dimensions are invalid");
+  const scale = Math.min(1, 1280 / width, 960 / height);
+  return { width: Math.max(1, Math.round(width * scale)), height: Math.max(1, Math.round(height * scale)) };
+}
+
+/** Composite a viewport screenshot onto white for remote viewers. */
+async function encodeNativeScreenshot(document: unknown, png: string) {
+  if (png.length > 32_000_022 || !/^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(png))
     throw Error("Desktop returned an invalid browser screenshot");
   type ScreenshotImage = {
     src: string; naturalWidth: number; naturalHeight: number; decode(): Promise<void>;
@@ -509,16 +505,12 @@ async function encodeNativeScreenshot(document: unknown, browserId: string, valu
   const Image = captureDocument.defaultView?.Image ??
     (globalThis as unknown as { Image: new () => ScreenshotImage }).Image;
   const decoded = new Image();
-  decoded.src = `data:image/png;base64,${image.dataBase64}`;
+  decoded.src = png;
   await decoded.decode();
-  const { naturalWidth: sourceWidth, naturalHeight: sourceHeight } = decoded;
-  if (!Number.isFinite(sourceWidth) || !Number.isFinite(sourceHeight) ||
-    sourceWidth <= 0 || sourceHeight <= 0 || sourceWidth * sourceHeight > 64_000_000)
-    throw Error("Desktop screenshot dimensions are invalid");
-  const scale = Math.min(1, 1280 / sourceWidth, 960 / sourceHeight);
+  const target = mirrorSize(decoded.naturalWidth, decoded.naturalHeight);
   const canvas = captureDocument.createElement("canvas");
-  canvas.width = Math.max(1, Math.round(sourceWidth * scale));
-  canvas.height = Math.max(1, Math.round(sourceHeight * scale));
+  canvas.width = target.width;
+  canvas.height = target.height;
   const context = canvas.getContext("2d");
   if (!context) throw Error("Desktop screenshot encoder is unavailable");
   context.fillStyle = "#ffffff";
@@ -559,6 +551,7 @@ export function mountNativeGuest(
   if (!api) return null;
   type Anchor = {
     ownerDocument: {
+      visibilityState?: string;
       createElement(tag: string): NativeGuest;
       body: { appendChild(guest: NativeGuest): void };
     };
@@ -571,7 +564,8 @@ export function mountNativeGuest(
   const guest = document.createElement("webview");
   guest.setAttribute("partition", api.profilePartition);
   guest.setAttribute("blinkfeatures", "WebMCP,DeclarativeWebMCP");
-  guest.setAttribute("src", /^https?:\/\//.test(initialUrl) ? initialUrl : "about:blank");
+  let url = /^https?:\/\//.test(initialUrl) ? initialUrl : "about:blank";
+  guest.setAttribute("src", url);
   guest.setAttribute("allowpopups", "");
   guest.style.backgroundColor = "#ffffff";
   guest.style.flex = "1";
@@ -581,8 +575,43 @@ export function mountNativeGuest(
   let ready = false;
   let disposed = false;
   let generation = 0;
+  let title = "";
+  let canGoBack = false;
+  let canGoForward = false;
+  let historyRevision = 0;
+  let readingHistory = false;
+  // WebView getters use synchronous IPC. Calling them in the frame loop
+  // freezes the entire host renderer while Electron encodes a screenshot.
+  const readHistory = async () => {
+    if (!ready || disposed || readingHistory) return;
+    readingHistory = true;
+    const revision = historyRevision;
+    try {
+      const reply = await api.executeAutomationCommand({
+        type: "browser.automation.execute.request",
+        requestId: `native-history-${browserId}-${revision}`,
+        workspaceId,
+        command: { command: "list_tabs", args: {} },
+      }, { serverId, uploadRoot: null });
+      if (disposed || revision !== historyRevision || !reply.ok) return;
+      const { tabs } = reply.result as { tabs?: Array<{
+        browserId: string; url: string; title?: string; canGoBack?: boolean; canGoForward?: boolean;
+      }> };
+      const tab = tabs?.find((item) => item.browserId === browserId);
+      if (!tab || tab.url !== url) return;
+      canGoBack = tab.canGoBack === true;
+      canGoForward = tab.canGoForward === true;
+      if (!title && tab.title) title = tab.title;
+    } catch {
+      // History controls can wait until the next navigation.
+    } finally {
+      readingHistory = false;
+      if (revision !== historyRevision) void readHistory();
+    }
+  };
   let size = { width: 1280, height: 800 };
   let lastCapture = 0;
+  let bridgeFreshUntil = 0;
   let waitingSince: number | null = null;
   let lastDesktopScreenshotAt = -Infinity;
   const streamReads = new Set<number>();
@@ -596,6 +625,7 @@ export function mountNativeGuest(
     nextFrame = null;
     stillError = null;
     waitingSince = null;
+    bridgeFreshUntil = 0;
   };
   const register = async () => {
     try {
@@ -606,16 +636,30 @@ export function mountNativeGuest(
         workspaceId,
         webContentsId: guest.getWebContentsId(),
       });
-      if (!disposed) ready = true;
+      if (!disposed) {
+        ready = true;
+        void readHistory();
+      }
     } catch (error) {
       onError(String(error));
     }
   };
   guest.addEventListener("dom-ready", () => void register());
-  guest.addEventListener("did-navigate", pageChanged);
-  guest.addEventListener("did-navigate-in-page", (event) => {
-    if (event.isMainFrame) pageChanged();
+  const navigated = (address?: string) => {
+    historyRevision++;
+    if (address) url = address;
+    pageChanged();
+  };
+  guest.addEventListener("did-navigate", (event) => {
+    title = "";
+    navigated(event?.url);
   });
+  guest.addEventListener("did-navigate-in-page", (event) => {
+    if (!event.isMainFrame) return;
+    navigated(event.url);
+    void readHistory();
+  });
+  guest.addEventListener("page-title-updated", (event) => { title = event.title ?? ""; });
   let inputEnabled = false;
   let lastBounds = { width: 1280, height: 800 };
   const position = () => {
@@ -646,13 +690,13 @@ export function mountNativeGuest(
       size = next;
       return {
         browserId,
-        url: guest.getURL(),
-        title: guest.getTitle(),
+        url,
+        title,
         width: size.width,
         height: size.height,
         generation,
-        canGoBack: guest.canGoBack(),
-        canGoForward: guest.canGoForward(),
+        canGoBack,
+        canGoForward,
         cdp:
           typeof api.sendNativeCommand === "function" &&
           typeof api.readNativeEvents === "function",
@@ -725,8 +769,41 @@ export function mountNativeGuest(
     }, { serverId, uploadRoot: null });
     if (disposed || before !== generation) return null;
     if (!reply.ok) throw Error(reply.error?.message ?? "Desktop screenshot failed");
-    const frame = await encodeNativeScreenshot(document, browserId, reply.result);
+    const image = reply.result as { browserId?: string; mimeType?: string; dataBase64?: string } | null;
+    if (image?.browserId !== browserId || image.mimeType !== "image/png" || typeof image.dataBase64 !== "string")
+      throw Error("Desktop returned an invalid browser screenshot");
+    const frame = await encodeNativeScreenshot(document, `data:image/png;base64,${image.dataBase64}`);
     return disposed || before !== generation ? null : frame;
+  };
+  let surfacePending = false;
+  const fallbackScreenshot = async (sequence: number, current: () => boolean) => {
+    // A parked WebView needs Desktop to force a paint. For a visible guest,
+    // avoid encoding a full-resolution PNG on Electron's main thread.
+    if (host && document.visibilityState !== "hidden" && guest.capturePage && !surfacePending) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const capture = guest.capturePage();
+        surfacePending = true;
+        const image = await Promise.race([
+          capture.finally(() => { surfacePending = false; }),
+          new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), STILL_INTERVAL_MS); }),
+        ]);
+        if (!current()) return null;
+        if (image) {
+          const { width, height } = image.getSize();
+          const target = mirrorSize(width, height);
+          const scaled = width === target.width && height === target.height
+            ? image : image.resize({ ...target, quality: "good" });
+          // NativeImage.toJPEG requires a Node Buffer in the sandboxed renderer.
+          return await encodeNativeScreenshot(document, scaled.toDataURL());
+        }
+      } catch {
+        // Empty or unavailable compositor surfaces can still use Desktop automation.
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    return current() ? desktopScreenshot(sequence) : null;
   };
   return {
     state,
@@ -754,8 +831,10 @@ export function mountNativeGuest(
         void api.captureNativeFrame({ browserId, workspaceId, notBefore: changedAt }).then(
           (frame) => {
             if (!disposed && before === generation && frame &&
-              frame.capturedAt > Math.max(changedAt, lastCapture, nextFrame?.capturedAt ?? 0))
+              frame.capturedAt > Math.max(changedAt, lastCapture, nextFrame?.capturedAt ?? 0)) {
               nextFrame = frame;
+              bridgeFreshUntil = frame.capturedAt + NATIVE_FRAME_TTL_MS;
+            }
           },
           () => { /* The independent Desktop screenshot can still provide a frame. */ },
         ).finally(() => streamReads.delete(now));
@@ -774,10 +853,12 @@ export function mountNativeGuest(
       }
 
       waitingSince ??= now;
-      if (!stillRead && now - Math.max(waitingSince, lastDesktopScreenshotAt) >= STILL_INTERVAL_MS) {
+      // A quiet page returns the same frame until the bridge refreshes it.
+      // Give that refresh time to finish before requesting a full-size PNG.
+      if (!stillRead && now - Math.max(waitingSince, bridgeFreshUntil, lastDesktopScreenshotAt) >= STILL_INTERVAL_MS) {
         const previous = lastCapture;
         const current = () => !disposed && before === generation && lastCapture === previous && !nextFrame;
-        stillRead = desktopScreenshot(sequence).then(
+        stillRead = fallbackScreenshot(sequence, current).then(
           (frame) => {
             if (frame && current()) nextFrame = frame;
           },
@@ -956,6 +1037,7 @@ export function mountNativeGuest(
       throw Error(`Unknown native browser operation: ${command.operation}`);
     },
     inputEnabled(enabled) {
+      if (inputEnabled === enabled) return;
       inputEnabled = enabled;
       position();
     },

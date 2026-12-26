@@ -22,6 +22,12 @@ The `prepare:native-desktop` helper is retained only for development against old
 
 Apply `native-bridge.patch` at the recorded source revision, run the repository's desktop typecheck/lint and browser automation tests, then build its desktop package. The bridge is platform-independent Electron code; the distribution-copy helper currently supports Linux AppDirs.
 
+## Desktop console privacy
+
+`desktop-app-console.patch` is an independent source patch for `js2me/paseo` at `fork-desktop-v0.22.4-js2me.13` (`0c230977a6bae9c21e7b339249c3c4060a9da352`). That revision already includes the native bridge. Apply the console patch from the Desktop repository root using `git apply`, then run `npx vitest run packages/desktop/src/diagnostics/app-console.test.ts --bail=1` and `npm run typecheck --workspace=@getpaseo/desktop`.
+
+The global Electron console listener can persist messages from guest pages and sign-in popups to `main.log`, including authorization data printed by a site. The patch subscribes only to the app's own windows and checks the frame and script origin. It takes effect in a rebuilt Desktop. Installing the plugin leaves Desktop and existing logs unchanged. Treat older logs as sensitive.
+
 ## Validation
 
 The native smoke test uses a real Electron WebView and the actual bridge, registry and browser automation IPC. It exercises snapshots, native screenshots, tabs, HttpOnly cookies and CDP, then mirrors the same guest into a phone-sized web client. It parks the React desktop panel and hides its window before checking fresh frames and mobile touch. No personal browser profile is used.

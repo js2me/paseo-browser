@@ -201,6 +201,99 @@ it("waits for the native guest to be ready before dispatching the first navigati
   expect(await pending).toEqual({ opened: true });
 });
 
+it("lets agents inspect and leave a tab which never became ready", async () => {
+  const relay = fixture();
+  const waiting = (results: Array<{ id: string; result: unknown }> = []) => relay.exchange({
+    clientId: desktop, workspaceId: "workspace", state: null, frame: null, results,
+  });
+  waiting();
+  expect(await relay.command("workspace", "agent", "status")).toMatchObject({
+    connected: true, state: null, error: expect.stringMatching(/not ready/),
+  });
+  const stale = relay.command("workspace", "agent", "open", { url: state.url })
+    .catch((error: Error) => error.message);
+  const tabs = relay.command("workspace", "agent", "tabs.list");
+  const list = waiting().commands[0];
+  expect(list.operation).toBe("tabs.list");
+  const select = relay.command("workspace", "agent", "tabs.select", { tabId: state.browserId });
+  const recover = waiting([{ id: list.id, result: { tabs: [] } }]).commands[0];
+  expect(await tabs).toEqual({ tabs: [] });
+  expect(recover.operation).toBe("tabs.select");
+  expect(await stale).toMatch(/not sent/);
+  expect(exchange(relay, [{ id: recover.id, result: {} }]).commands).toEqual([]);
+  await select;
+});
+
+it("waits for an active command, then lets a user close the stalled tab and release the workspace", async () => {
+  vi.useFakeTimers();
+  const relay = fixture(() => 1000);
+  exchange(relay);
+  const opening = relay.command("workspace", "agent", "open", { url: state.url })
+    .catch((error: Error) => error.message);
+  const original = exchange(relay).commands[0];
+  await vi.advanceTimersByTimeAsync(30_000);
+  const close = relay.action({ workspaceId: "workspace", viewerId: phone, operation: "tabs.close", input: {} });
+  expect(exchange(relay).commands).toEqual([]);
+  await vi.advanceTimersByTimeAsync(5_000);
+  expect(await opening).toContain("timed out");
+  const closing = exchange(relay).commands[0];
+  expect(closing.operation).toBe("tabs.close");
+  const replacement = { ...state, browserId: "other" };
+  relay.exchange({
+    clientId: desktop, workspaceId: "workspace", state: { ...replacement, tabs: [replacement] },
+    frame: null, results: [{ id: closing.id, result: { closed: true } }],
+  });
+  expect(await close).toEqual({ result: { closed: true } });
+  expect(relay.release("workspace", desktop)).toEqual({ released: true });
+  expect(exchange(relay, [{ id: original.id, result: { opened: true } }]).commands).toEqual([]);
+});
+
+it("keeps an unconfirmed command on its own tab and never retargets skipped work", async () => {
+  vi.useFakeTimers();
+  const relay = fixture(() => 1000);
+  exchange(relay);
+  const scroll = relay.command("workspace", "agent", "automation", { name: "scroll" })
+    .catch((error: Error) => error.message);
+  const blocked = exchange(relay).commands[0];
+  const tabs = relay.command("workspace", phone, "tabs.list");
+  const list = exchange(relay).commands[0];
+  expect(list.operation).toBe("tabs.list");
+  exchange(relay, [{ id: list.id, result: { tabs: [state] } }]);
+  await tabs;
+  await vi.advanceTimersByTimeAsync(35_000);
+  expect(await scroll).toContain("timed out");
+  expect(await relay.command("workspace", "agent", "status")).toMatchObject({
+    connected: true, error: expect.stringMatching(/timed out/),
+  });
+  const old = relay.command("workspace", "agent", "evaluate", { expression: "old()" })
+    .catch((error: Error) => error.message);
+  const open = relay.command("workspace", phone, "tabs.create", {});
+  const create = exchange(relay).commands[0];
+  expect(create.operation).toBe("tabs.create");
+  expect(await old).toMatch(/not sent/);
+  const second = { ...state, browserId: "second" };
+  const onSecond = (results: Array<{ id: string; result: unknown }> = []) => relay.exchange({
+    clientId: desktop, workspaceId: "workspace", state: second, frame: null, results,
+  });
+  onSecond([{ id: create.id, result: { tabId: second.browserId } }]);
+  await open;
+  const fresh = relay.command("workspace", "agent", "evaluate", { expression: "fresh()" });
+  const next = onSecond().commands[0];
+  expect(next.input).toEqual({ expression: "fresh()" });
+  onSecond([{ id: next.id, result: 42 }]);
+  expect(await fresh).toBe(42);
+  const returning = relay.command("workspace", "agent", "tabs.select", { tabId: state.browserId });
+  const select = onSecond().commands[0];
+  exchange(relay, [{ id: select.id, result: {} }]);
+  await returning;
+  const pending = relay.command("workspace", "agent", "reload");
+  expect(exchange(relay).commands).toEqual([]);
+  const reload = exchange(relay, [{ id: blocked.id, result: {} }]).commands[0];
+  expect(reload.operation).toBe("reload");
+  exchange(relay, [{ id: reload.id, result: {} }]);
+  await pending;
+});
+
 it('uses host receipt time for remote desktop frames instead of assuming synchronized machine clocks',()=>{
  const relay=fixture(()=>1_000_000);exchange(relay);
  const frame={sequence:1,capturedAt:100,data:'data:image/jpeg;base64,/9j/',width:1280,height:800,generation:1,browserId:'native-one'};

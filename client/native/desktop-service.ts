@@ -1,4 +1,5 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
+import { restorableUrl } from "./restore-url";
 import {
   nativeControlRpc,
   nativeExchangeRpc,
@@ -34,6 +35,28 @@ type Desktop = {
   timer: ReturnType<typeof setTimeout> | null;
   stopped: boolean;
 };
+function listTabs(desktop: Desktop, selected: NativeState | null) {
+  return [...desktop.guests].map(([browserId, guest]) => {
+    const state = guest === desktop.guest ? selected : guest.state();
+    return { browserId, url: state?.url ?? "about:blank", title: state?.title ?? "New tab" };
+  });
+}
+
+function selectedTab(desktop: Desktop) {
+  return [...desktop.guests].find(([, guest]) => guest === desktop.guest)!;
+}
+
+function sameState(a: NativeState | null, b: NativeState | null) {
+  if (!a || !b) return a === b;
+  return a.browserId === b.browserId && a.generation === b.generation &&
+    a.title === b.title && a.url === b.url && a.width === b.width && a.height === b.height &&
+    a.canGoBack === b.canGoBack && a.canGoForward === b.canGoForward && a.cdp === b.cdp &&
+    a.tabs?.length === b.tabs?.length && (a.tabs ?? []).every((tab, index) => {
+      const other = b.tabs?.[index];
+      return other?.browserId === tab.browserId && other.title === tab.title && other.url === tab.url;
+    });
+}
+
 // Paseo can keep several panels for one workspace mounted when switching chats.
 // Resolve their current DOM refs again when visibility changes without a React remount.
 function presentVisiblePanel(desktop: Desktop) {
@@ -151,14 +174,9 @@ export class NativeDesktopService {
     return { id, guest };
   }
   private async execute(scope: NativeBrowserScope, desktop: Desktop, command: NativeCommand) {
-    const tabs = () =>
-      [...desktop.guests].map(([browserId, guest]) => ({
-        browserId,
-        url: guest.state()?.url ?? "about:blank",
-        title: guest.state()?.title ?? "New tab",
-      }));
-    if (command.operation === "tabs.list")
-      return { tabs: tabs(), selected: desktop.guest.state()?.browserId };
+    if (command.operation === "tabs.list") {
+      return { tabs: listTabs(desktop, desktop.guest.state()), selected: selectedTab(desktop)[0] };
+    }
     if (command.operation === "tabs.create") {
       if (desktop.guests.size >= 8) throw Error("Native browser tab limit reached");
       const created = this.createGuest(
@@ -183,8 +201,7 @@ export class NativeDesktopService {
       return { tabId: command.input.tabId };
     }
     if (command.operation === "tabs.close") {
-      const current = [...desktop.guests].find(([, guest]) => guest === desktop.guest);
-      if (!current) throw Error("Native tab is unavailable");
+      const current = selectedTab(desktop);
       if (desktop.guests.size === 1) {
         const created = this.createGuest(scope, desktop.anchor, "about:blank", (message) => {
           desktop.snapshot.error = message;
@@ -197,12 +214,14 @@ export class NativeDesktopService {
       desktop.guest.present(desktop.anchor);
       return { closed: true };
     }
+    const target = desktop.guest;
     if (command.operation === "automation" && command.input.name === "upload" &&
       await isLocalNativeBrowserHost(scope.serverId)) {
       const workspace = await this.client.paseo.workspaces.ref(scope.workspaceId).refresh();
-      return desktop.guest.execute(command, workspace?.workspaceDirectory ?? null);
+      if (desktop.stopped || desktop.guest !== target) throw Error("Tab changed before the upload started");
+      return target.execute(command, workspace?.workspaceDirectory ?? null);
     }
-    return desktop.guest.execute(command);
+    return target.execute(command);
   }
   attach(scope: NativeBrowserScope, panel: PanelRef | null, initialUrl: string, listener: Listener) {
     const { workspaceId } = scope;
@@ -211,7 +230,14 @@ export class NativeDesktopService {
     if (!desktop) {
       const panels = new Map<Listener, PanelRef | null>();
       const snapshot: Snapshot = { state: null, controller: null, error: null, remote: false };
+      let published: Snapshot | undefined;
       const publish = () => {
+        // The host displays the WebView directly. A new mirror frame alone
+        // doesn't require rendering the host's React controls again.
+        if (published && published.controller === snapshot.controller &&
+          published.error === snapshot.error && published.remote === snapshot.remote &&
+          sameState(published.state, snapshot.state)) return;
+        published = { ...snapshot };
         for (const listener of panels.keys()) listener({ ...snapshot });
       };
       const onError = (error: string) => {
@@ -253,7 +279,8 @@ export class NativeDesktopService {
       let captureError: string | null = null;
       let waitingSince: number | null = null;
       let lastActiveAt = Date.now();
-      let executing = 0;
+      // A closed WebView may never settle an outstanding command.
+      const executing = new WeakMap<NativeGuestController, number>();
       const pump = async () => {
         if (owned.stopped) return;
         try {
@@ -268,12 +295,7 @@ export class NativeDesktopService {
             captureError = null;
             waitingSince = null;
           }
-          if (snapshot.state)
-            snapshot.state.tabs = [...owned.guests].map(([browserId, tab]) => ({
-              browserId,
-              url: tab.state()?.url ?? "about:blank",
-              title: tab.state()?.title ?? "New tab",
-            }));
+          if (snapshot.state) snapshot.state.tabs = listTabs(owned, snapshot.state);
           const frame = capturedFrame;
           capturedFrame = null;
           if (owned.stopped) return;
@@ -306,20 +328,19 @@ export class NativeDesktopService {
           snapshot.controller = reply.controller;
           snapshot.error = captureError;
           streaming = reply.streaming;
-          if (owned.panels.size || streaming || reply.controller || reply.commands.length ||
-            completed.length || executing) lastActiveAt = Date.now();
-          if (!owned.panels.size && !streaming && !reply.controller &&
-            !reply.commands.length && !completed.length && !executing &&
-            Date.now() - lastActiveAt >= IDLE_WORKSPACE_MS) {
+          const busy = owned.panels.size || streaming || reply.controller || reply.commands.length ||
+            completed.length || [...owned.guests.values()].some((tab) => executing.has(tab));
+          if (busy) lastActiveAt = Date.now();
+          else if (Date.now() - lastActiveAt >= IDLE_WORKSPACE_MS) {
             const { released } = await this.client.rpc(nativeReleaseRpc, {
               workspaceId, clientId: this.clientId,
             });
             if (owned.stopped) return;
             if (released && !owned.panels.size) {
               const tabs = [...owned.guests].map(([id, guest]) => ({
-                id, url: guest.state()?.url ?? "about:blank",
+                id, url: restorableUrl(guest.state()?.url) ?? "about:blank",
               }));
-              const selected = [...owned.guests].find(([, guest]) => guest === owned.guest)![0];
+              const [selected] = selectedTab(owned);
               if (this.savedWorkspaces.size >= MAX_SAVED_WORKSPACES)
                 this.savedWorkspaces.delete(this.savedWorkspaces.keys().next().value!);
               this.savedWorkspaces.set(workspaceId, { tabs, selected });
@@ -334,11 +355,16 @@ export class NativeDesktopService {
           }
           publish();
           for (const command of reply.commands) {
-            executing++;
+            const target = owned.guest;
+            executing.set(target, (executing.get(target) ?? 0) + 1);
             void this.execute(scope, owned, command).then(
               (result) => { if (!owned.stopped) results.push({ id: command.id, result }); },
               (error) => { if (!owned.stopped) results.push({ id: command.id, error: String(error) }); },
-            ).finally(() => { executing--; });
+            ).finally(() => {
+              const remaining = executing.get(target)! - 1;
+              if (remaining) executing.set(target, remaining);
+              else executing.delete(target);
+            });
           }
           // A parked guest can wait indefinitely for paint. Keep heartbeats,
           // commands and captures of other tabs independent of that wait.

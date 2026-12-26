@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
+import { existsSync } from "node:fs";
 import { mkdtemp, writeFile, rm, readFile, mkdir } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
@@ -35,6 +36,8 @@ const errors: string[] = [];
 let hideRequested = false;
 let mirrorRequested = false;
 let stallRequested = false;
+let popupClosed = false;
+let hostReceivedClick = false;
 let desktopMirror: { decoded: boolean; hasGuest: boolean; hasDevTools: boolean; hasBridge: boolean } | undefined;
 let mobileInputs = 0;
 const rpc: any = {
@@ -64,6 +67,41 @@ const http = createServer(async (req, res) => {
       for await (const chunk of req) body += chunk;
       desktopMirror = JSON.parse(body);
       res.end();
+      return;
+    }
+    if (req.url === "/popup-closed" || req.url === "/host-clicked") {
+      if (req.url === "/popup-closed") popupClosed = true;
+      else hostReceivedClick = true;
+      res.end();
+      return;
+    }
+    if (req.url === "/login") {
+      res.end(`<!doctype html><title>Sign in</title>
+        <button style="width:160px;height:64px" id="login">Sign in</button>
+        <script>
+          let popup;
+          login.onclick = () => {
+            popup = window.open("http://localhost:" + location.port + "/provider", "sign-in", "popup,width=480,height=560")
+          }
+          window.addEventListener("message", e => {
+            if (e.source === popup && e.origin === location.origin && e.data === "success")
+              location.replace("/signed-in")
+          })
+        </script>`);
+      return;
+    }
+    if (req.url === "/provider") {
+      res.end(`<!doctype html><title>Provider</title>
+        <script>setTimeout(() => location.replace("${url}/return"), 200)</script>`);
+      return;
+    }
+    if (req.url === "/return") {
+      res.end(`<!doctype html><script>opener.postMessage("success", location.origin); window.close()</script>`);
+      return;
+    }
+    if (req.url === "/signed-in") {
+      res.end(`<!doctype html><title>Signed in</title>
+        <button style="width:160px;height:64px" onclick="this.textContent='Clicked'">Continue</button>`);
       return;
     }
     if (req.url === "/app.js") {
@@ -104,6 +142,13 @@ await writeFile(
   `const {contextBridge,ipcRenderer}=require('electron');
   let stalled=false;
   ipcRenderer.on('stall-frame-reads',()=>{stalled=true});
+  // The app normally acknowledges the Desktop pointer focus guard.
+  let composing=false;
+  window.addEventListener('compositionstart',()=>{composing=true},true);
+  window.addEventListener('compositionend',()=>{composing=false},true);
+  ipcRenderer.on('paseo:event:browser-focus-guard',(_, {token,active})=>{
+    if(active)ipcRenderer.send('paseo:browser:focus-guard-ready',{token,composing});
+  });
   contextBridge.exposeInMainWorld('paseoDesktop',{invoke:async()=>({serverId:'test'}),browser:{
     profilePartition:'persist:paseo-browser',
     registerAttachedBrowser:input=>ipcRenderer.invoke('register',input),
@@ -114,8 +159,11 @@ await writeFile(
     executeAutomationCommand:(input,context)=>ipcRenderer.invoke('paseo:browser:execute-automation-command',input,context)
   }});`,
 );
+const features = join(checkout, "packages/desktop/src/features");
+const registration = join(features, "browser-automation/register.ts");
 const main = `import {app,BrowserWindow,ipcMain,session,webContents} from 'electron';
-import {registerBrowserAutomationIpc} from ${JSON.stringify(join(checkout, "packages/desktop/src/features/browser-automation/ipc.ts"))};
+import {registerBrowserAutomationIpc} from ${JSON.stringify(existsSync(registration) ? registration : join(features, "browser-automation/ipc.ts"))};
+import {decideBrowserWindowOpenRequest} from ${JSON.stringify(join(features, "browser-webviews/window-open.ts"))};
 import {registerAttachedPaseoBrowser,unregisterPaseoBrowserFromHost} from ${JSON.stringify(join(checkout, "packages/desktop/src/features/browser-webviews/index.ts"))};
 app.setPath('userData',${JSON.stringify(join(directory, "profile"))});app.on('window-all-closed',()=>app.quit());
 app.whenReady().then(async()=>{registerBrowserAutomationIpc();
@@ -123,6 +171,27 @@ ipcMain.handle('register',(event,input)=>{const ok=registerAttachedPaseoBrowser(
 ipcMain.handle('unregister',(event,id)=>unregisterPaseoBrowserFromHost(event.sender.id,id));
 const newWindow=()=>new BrowserWindow({show:true,width:1280,height:900,webPreferences:{webviewTag:true,preload:${JSON.stringify(join(directory, "preload.cjs"))},sandbox:true,contextIsolation:true,nodeIntegration:false,backgroundThrottling:false}});
 const window=newWindow();
+window.webContents.on('did-attach-webview',(_,guest)=>{
+  guest.setWindowOpenHandler(details=>{
+    const decision=decideBrowserWindowOpenRequest({...details,hasPostBody:!!details.postBody});
+    if(decision.kind!=='popup')return {action:'deny'};
+    return {action:'allow',overrideBrowserWindowOptions:{
+      parent:window,webPreferences:{session:guest.session,sandbox:true,contextIsolation:true,nodeIntegration:false,webviewTag:false}
+    }};
+  });
+  guest.on('did-create-window',popup=>popup.once('closed',async()=>{
+    await fetch(${JSON.stringify(url + "/popup-closed")});
+    const host=window.webContents;
+    const point=await host.executeJavaScript(\`new Promise(resolve=>requestAnimationFrame(()=>{
+      const field=document.querySelector('[aria-label="Native browser address"]');
+      field.addEventListener('click',()=>fetch('/host-clicked'),{once:true});
+      const box=field.getBoundingClientRect();
+      resolve({x:Math.round(box.left+15),y:Math.round(box.top+10)});
+    }))\`);
+    for(const type of ['mouseMove','mouseDown','mouseUp'])
+      host.sendInputEvent({...point,type,button:'left',clickCount:1});
+  }));
+});
 window.webContents.on('console-message',(...args)=>console.log('RENDERER',...args.slice(1)));window.webContents.on('did-fail-load',(...args)=>console.log('LOAD FAILED',...args.slice(1)));setTimeout(async()=>console.log('STATE',await window.webContents.executeJavaScript('JSON.stringify({text:document.body.innerText,html:document.body.innerHTML.slice(0,1500),host:!!globalThis.paseoDesktop})')),2000);
 await window.loadURL(${JSON.stringify(url)});
 setInterval(async()=>{
@@ -156,7 +225,10 @@ await build({
   platform: "node",
   format: "esm",
   external: ["electron"],
-  alias: { "@getpaseo/protocol/browser-native": join(checkout, "packages/protocol/src/browser-native.ts") },
+  alias: {
+    "@getpaseo/protocol/browser-native": join(checkout, "packages/protocol/src/browser-native.ts"),
+    "@getpaseo/protocol/browser-automation/rpc-schemas": join(checkout, "packages/protocol/src/browser-automation/rpc-schemas.ts"),
+  },
   outfile: join(directory, "main.mjs"),
 });
 const display = await createPrivateVirtualDisplay();
@@ -201,7 +273,33 @@ try {
     assert.ok(!result.isError, JSON.stringify(result));
     return JSON.parse(result.content[0].text);
   };
+  await call("native_browser_open", { url: `${url}/login` });
+  const loginTab = relay.watch("native-test", "test-native-monitor", 0).state;
+  assert.ok(loginTab);
+  await call("native_browser_cursor", { x: 40, y: 30, action: "click" });
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const { state, frame } = relay.watch("native-test", "test-native-monitor", 0);
+    if (popupClosed && hostReceivedClick && state?.title === "Signed in" && frame) break;
+    await pause(100);
+  }
+  assert.ok(popupClosed, "The sign-in popup closed itself");
+  assert.ok(hostReceivedClick, "The host painted and received a click after popup dismissal");
+  const signedIn = relay.watch("native-test", "test-native-monitor", 0);
+  assert.equal(signedIn.state?.url, url + "/signed-in");
+  assert.equal(signedIn.state.title, "Signed in");
+  assert.equal(signedIn.frame?.browserId, loginTab.browserId);
+  assert.equal(signedIn.frame.generation, signedIn.state.generation);
+  assert.ok(signedIn.frame.generation > loginTab.generation);
+  await call("native_browser_cursor", { x: 40, y: 30, action: "click" });
+  assert.equal(await call("evaluate_script", {
+    function: '() => document.querySelector("button").textContent',
+  }), "Clicked");
   await call("native_browser_open", { url: `${url}/fixture` });
+  for (let i = 0; i < 40; i++) {
+    if (relay.watch("native-test", "test-native-monitor", 0).state?.canGoBack) break;
+    await pause(50);
+  }
+  assert.equal(relay.watch("native-test", "test-native-monitor", 0).state?.canGoBack, true);
   await call("evaluate_script", { function: `() => {
     (document.modelContext ?? navigator.modelContext).registerTool({
       name: "native_echo", description: "Echo", execute: async () => ({message: "native WebMCP works"})
@@ -306,6 +404,8 @@ try {
   await call("cdp_send", { method: "Debugger.enable" });
   const paused = call("cdp_send", { method: "Runtime.evaluate", params: { expression: "(() => { const local = 42; debugger; return local; })()", returnByValue: true } });
   const pausedEvent = await waitForEvent("Debugger.paused");
+  const pausedTabs = await call("shared_browser_tabs");
+  assert.equal(pausedTabs.selected, loginTab.browserId, "Tab management is available while the page is paused");
   const pausedFrame = pausedEvent.params.callFrames[0];
   const localValue = await call("cdp_send", { method: "Debugger.evaluateOnCallFrame", params: { callFrameId: pausedFrame.callFrameId, expression: "local", returnByValue: true } });
   assert.equal(localValue.result.value, 42);
@@ -420,7 +520,24 @@ try {
     Array.from((globalThis as any).document.querySelectorAll('[aria-label="Live native browser"]'))
       .some((image: any) => Math.abs(image.getBoundingClientRect().width - width) < 1), {}, bounds.width);
   assert.equal(mobileInputs, 1, "Pinching back to fit does not send a page click");
-  const white=await page.evaluate(`(()=>{const image=document.images[0];const canvas=document.createElement('canvas');canvas.width=image.naturalWidth;canvas.height=image.naturalHeight;const context=canvas.getContext('2d');context.drawImage(image,0,0);const bytes=context.getImageData(0,0,canvas.width,canvas.height).data;let count=0;for(let i=0;i<bytes.length;i+=4)if(bytes[i]>230&&bytes[i+1]>230&&bytes[i+2]>230)count++;return count/(bytes.length/4);})()`);
+  // React Native Web keeps a transparent <img> in each of two layers.
+  // Only the parent of the committed front image is visible.
+  const frontImage = `Array.from(document.images).find(image =>
+    image.alt === 'Live native browser' && image.naturalWidth &&
+    getComputedStyle(image.parentElement).opacity === '1')`;
+  const white = await page.evaluate(`(() => {
+    const image = ${frontImage};
+    const canvas = document.createElement('canvas');
+    canvas.width = image.naturalWidth;
+    canvas.height = image.naturalHeight;
+    const context = canvas.getContext('2d');
+    context.drawImage(image, 0, 0);
+    const bytes = context.getImageData(0, 0, canvas.width, canvas.height).data;
+    let count = 0;
+    for (let i = 0; i < bytes.length; i += 4)
+      if (bytes[i] > 230 && bytes[i+1] > 230 && bytes[i+2] > 230) count++;
+    return count / (bytes.length / 4);
+  })()`);
   assert.ok(Number(white)>0.5,`Parked native page lost its painted content: white fraction=${white}`);
   // A stalled bridge must not hold the mirror on the previous page after
   // same-document navigation. Check the decoded mobile image, not just the URL.
@@ -434,7 +551,7 @@ try {
   await page.keyboard.type(photos);
   await page.keyboard.press("Enter");
   await page.waitForFunction(`(() => {
-    const image = Array.from(document.images).find(item => item.alt === 'Live native browser' && item.naturalWidth);
+    const image = ${frontImage};
     if (!image) return false;
     const context = document.createElement('canvas').getContext('2d');
     context.drawImage(image, 0, 0, 1, 1);
@@ -448,7 +565,7 @@ try {
   assert.equal(recovered.error, null);
   assert.deepEqual(errors, []);
   console.log(
-    `PASS: native Electron WebView, native snapshots/screenshots/tabs, DOM/CSS, CDP/HttpOnly cookies, dialog replies and debugger resume, parked-pane mobile mirror, touch and stalled capture recovery;  ${sequences.size} fresh frames/3s; human and agent input share the same session.`,
+    `PASS: native Electron WebView, sign-in popup and host input, native snapshots/screenshots/tabs, DOM/CSS, CDP/HttpOnly cookies, dialog replies and debugger resume, parked-pane mobile mirror, touch and stalled capture recovery;  ${sequences.size} fresh frames/3s; human and agent input share the same session.`,
   );
 } catch (error) {
   console.error(log.slice(-10_000));

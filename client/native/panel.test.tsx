@@ -3,7 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 const fixture = vi.hoisted(() => ({
   slots: [] as any[], index: 0, effects: [] as (() => void)[],
   controller: null as string | null,
-  watch: vi.fn(), control: vi.fn(), action: vi.fn(),
+  watch: vi.fn(), control: vi.fn(), action: vi.fn(), remember: vi.fn(),
   reset: vi.fn(), receive: vi.fn(), discard: vi.fn(),
 }));
 vi.mock("react", async (original) => {
@@ -45,7 +45,7 @@ vi.mock("react-native", () => ({
   View: "View", Text: "Text", Pressable: "Pressable", TextInput: "TextInput", ScrollView: "ScrollView",
 }));
 vi.mock("@getpaseo/plugin/client", () => ({
-  useTabState: () => [{ url: "about:blank" }, () => {}],
+  useTabState: () => [{ url: "about:blank" }, fixture.remember],
   useRpc: (contract: {name: string}) => ({
     "native.watch": fixture.watch, "native.control": fixture.control, "native.action": fixture.action,
   })[contract.name],
@@ -62,9 +62,9 @@ import { NativeBrowserPanel } from "./panel";
 
 let tree: any;
 const props = { host: { id: "host" }, workspaceId:"workspace", tab:{}, theme:{colors:{}}, layout:{compact:true} } as any;
-function render() {
+function render(panelProps = props) {
   fixture.index = 0; fixture.effects = [];
-  tree = NativeBrowserPanel(props);
+  tree = NativeBrowserPanel(panelProps);
   for (const effect of fixture.effects) effect();
 }
 function nodes(node: any): any[] {
@@ -101,6 +101,70 @@ it("shows an empty tab and waits for an address without a control handoff", () =
   expect(find(p => p.children === "No website open")).toBeDefined();
   expect(find(p => p.children === "Take control")).toBeUndefined();
 });
+
+function watchOnce(url: string | null, browserId = "original") {
+  fixture.watch.mockResolvedValueOnce({
+    connected: url !== null, frame: null, error: null,
+    state: url ? { browserId, url, title: "", generation: 1 } : null,
+  });
+  return tick(66);
+}
+
+it("offers the lost page on a replacement host without replaying navigation", async () => {
+  const url = "https://example.test/account#photos";
+  await watchOnce(url);
+  await watchOnce(null);
+  expect(address().value).toBe(url);
+  expect(go().disabled).toBe(true);
+  await watchOnce("about:blank", "replacement");
+  expect(address().value).toBe(url);
+  expect(go().disabled).toBe(false);
+  expect(fixture.action).not.toHaveBeenCalled();
+  go().onPress();
+  await tick();
+  expect(fixture.action).toHaveBeenCalledWith(expect.objectContaining({ operation: "navigate", input: { url } }));
+  await watchOnce("https://example.test/home", "replacement");
+  expect(address().value).toBe("https://example.test/home");
+  await watchOnce("about:blank", "new-tab");
+  expect(address().value).toBe("");
+});
+
+it("clears the previous host's frame and address while waiting for the new host", async () => {
+  await watchOnce("https://example.test/");
+  const other = { ...props, host: { id: "other" } };
+  fixture.watch.mockImplementationOnce(() => new Promise(() => {}));
+  fixture.reset.mockClear();
+  render(other);
+  render(other);
+  expect(fixture.reset).toHaveBeenCalledOnce();
+  expect(address().value).toBe("");
+  expect(go().disabled).toBe(true);
+});
+
+it("keeps a typed draft through disconnection and ignores recovery on a new tab", async () => {
+  await watchOnce("https://example.test/");
+  await watchOnce(null);
+  await watchOnce("about:blank", "replacement");
+  await watchOnce("about:blank", "new-tab");
+  expect(address().value).toBe("");
+  await watchOnce("https://example.test/", "new-tab");
+  address().onChangeText("my draft");
+  await watchOnce(null);
+  await watchOnce("about:blank", "replacement-2");
+  expect(address().value).toBe("my draft");
+  expect(fixture.action).not.toHaveBeenCalled();
+});
+
+it.each(["?code=example&state=opaque", "#access_token=example"])(
+  "does not remember or restore an authorization result (%s)", async (suffix) => {
+    await watchOnce("https://example.test/return" + suffix);
+    await watchOnce(null);
+    await watchOnce("about:blank", "replacement");
+    expect(address().value).toBe("");
+    expect(fixture.remember).not.toHaveBeenCalled();
+    expect(fixture.action).not.toHaveBeenCalled();
+  },
+);
 
 it("submits navigation while another participant is active", async () => {
   fixture.controller = "agent";

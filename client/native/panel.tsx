@@ -17,6 +17,7 @@ import type { FrameCandidate } from "../workspace/browser-frame-buffer";
 import { ChromeIconButton } from "../workspace/browser-chrome";
 import { createStyles } from "../workspace/browser-panel-styles";
 import { nativeFrameCandidate } from "./frame-candidate";
+import { restorableUrl } from "./restore-url";
 import { mirrorTapPoint } from "./mirror-geometry";
 import { useMirrorGesture } from "./use-mirror-gesture";
 
@@ -53,7 +54,7 @@ export function NativeBrowserPanel({
   const [state, setState] = useState<NativeState | null>(null);
   const stateRef = useRef<NativeState | null>(null);
   const visibleFrameRef = useRef<BrowserFrame | null>(null);
-  const frameScope = `${workspaceId}/${clientId}`;
+  const frameScope = JSON.stringify([serverId, workspaceId, clientId]);
   const isCurrentFrame = useCallback((candidate: FrameCandidate) =>
     activeRef.current && candidate.viewerToken === frameScope &&
     candidate.frame.sessionId === stateRef.current?.browserId &&
@@ -67,13 +68,14 @@ export function NativeBrowserPanel({
   const [actionError, setActionError] = useState<string | null>(null);
   const error = actionError ?? connectionError;
   const [urlDraft, setUrl] = useState<string | null>(null);
+  const [recoveryUrl, setRecoveryUrl] = useState("");
   const [remembered, setRemembered] = useTabState(tab, nativeTabState, { url: "about:blank" });
-  const url = urlDraft ?? (state?.url.startsWith("http") ? state.url : "");
+  const url = urlDraft ?? (state?.url.startsWith("http") ? state.url : recoveryUrl);
   const empty = state?.url === "about:blank";
   const [text, setText] = useState("");
   useEffect(() => {
-    if (state?.url.startsWith("http") && state.url !== remembered.url)
-      setRemembered({ url: state.url });
+    const address = restorableUrl(state?.url);
+    if (address && address !== remembered.url) setRemembered({ url: address });
   }, [state?.url]);
   const [imageSize, setImageSize] = useState({ width: 0, height: 0 });
   const mirrorRect = frame ? containedRect(imageSize, frame) : null;
@@ -81,12 +83,20 @@ export function NativeBrowserPanel({
   const action = useRpc(nativeActionRpc);
 
   useEffect(() => {
+    stateRef.current = null;
+    setState(null);
+    setRecoveryUrl("");
+    reset();
+  }, [frameScope, local, reset]);
+
+  useEffect(() => {
     if (!local) return;
     if (!service) {
       setConnectionError("Reload the plugin to reconnect its native browser service.");
       return;
     }
-    return service.attachPanel({ serverId, workspaceId }, host, remembered.url, (snapshot) => {
+    const initialUrl = restorableUrl(remembered.url) ?? "about:blank";
+    return service.attachPanel({ serverId, workspaceId }, host, initialUrl, (snapshot) => {
       if (snapshot.remote) setRemote(true);
       setState(snapshot.state);
       setConnectionError(snapshot.error);
@@ -105,7 +115,16 @@ export function NativeBrowserPanel({
       try {
         const reply = await watch({ workspaceId, viewerId: clientId, afterSequence: sequence });
         if (stopped) return;
-        if (stateRef.current?.browserId !== reply.state?.browserId) {
+        const previous = stateRef.current;
+        // A replacement Desktop may start with one blank tab. Offer the old
+        // address for an explicit Go, without replaying navigation or input.
+        if (!reply.connected && previous) {
+          setRecoveryUrl(restorableUrl(previous.url) ?? "");
+        } else if (reply.state && (previous?.url !== reply.state.url ||
+          previous.browserId !== reply.state.browserId)) {
+          if (previous || reply.state.url !== "about:blank") setRecoveryUrl("");
+        }
+        if (previous?.browserId !== reply.state?.browserId) {
           sequence = 0;
           reset();
         }

@@ -1,0 +1,131 @@
+diff --git a/packages/desktop/src/diagnostics/app-console.test.ts b/packages/desktop/src/diagnostics/app-console.test.ts
+new file mode 100644
+index 0000000..3bada5f
+--- /dev/null
++++ b/packages/desktop/src/diagnostics/app-console.test.ts
+@@ -0,0 +1,62 @@
++import { EventEmitter } from "node:events";
++import type { WebContents } from "electron";
++import log from "electron-log/main";
++import { beforeEach, describe, expect, it, vi } from "vitest";
++import { forwardAppConsole } from "./app-console.js";
++
++vi.mock("electron-log/main", () => ({ default: { processMessage: vi.fn() } }));
++
++function fixture(trustedOrigin: string | null = "paseo://app") {
++  const mainFrame = { url: "paseo://app/workspaces/1", detached: false };
++  const contents = Object.assign(new EventEmitter(), { mainFrame, isDestroyed: () => false });
++  forwardAppConsole(contents as unknown as WebContents, trustedOrigin);
++  const write = (frame = mainFrame, sourceId = frame.url) =>
++    contents.emit("console-message", {
++      frame,
++      sourceId,
++      level: "warning",
++      message: "test message",
++    });
++  return { write, mainFrame };
++}
++
++describe("Desktop app console", () => {
++  beforeEach(() => vi.clearAllMocks());
++
++  it("preserves app diagnostics with renderer severity and process type", () => {
++    const { write } = fixture();
++    write();
++    expect(log.processMessage).toHaveBeenCalledExactlyOnceWith({
++      data: ["test message"],
++      date: expect.any(Date),
++      level: "warn",
++      variables: { processType: "renderer" },
++    });
++  });
++
++  it("drops child frames, other origins and detached frames", () => {
++    const { write, mainFrame } = fixture();
++    write({ ...mainFrame });
++    mainFrame.url = "https://app.example/sign-in";
++    write();
++    mainFrame.url = "paseo://app/";
++    mainFrame.detached = true;
++    write();
++    expect(log.processMessage).not.toHaveBeenCalled();
++  });
++
++  it("checks the source when Electron attributes child output to the main frame", () => {
++    const { write, mainFrame } = fixture();
++    write(mainFrame, "about:srcdoc");
++    write(mainFrame, "paseo://app/preview");
++    write(mainFrame, "https://website.example/script.js");
++    expect(log.processMessage).not.toHaveBeenCalled();
++    write(mainFrame, "paseo://app/_expo/static/js/web/entry.js");
++    expect(log.processMessage).toHaveBeenCalledOnce();
++  });
++
++  it("does not log when the app origin is unknown", () => {
++    fixture(null).write();
++    expect(log.processMessage).not.toHaveBeenCalled();
++  });
++});
+diff --git a/packages/desktop/src/diagnostics/app-console.ts b/packages/desktop/src/diagnostics/app-console.ts
+new file mode 100644
+index 0000000..79365a8
+--- /dev/null
++++ b/packages/desktop/src/diagnostics/app-console.ts
+@@ -0,0 +1,35 @@
++import type { WebContents } from "electron";
++import log from "electron-log/main";
++import { extractOrigin } from "../features/session-permissions.js";
++
++// A global electron-log console spy would also persist messages from arbitrary
++// websites and sign-in popups. Subscribe only on windows created for the app.
++export function forwardAppConsole(contents: WebContents, trustedOrigin: string | null): void {
++  if (!trustedOrigin) return;
++  contents.on("console-message", ({ frame, sourceId, level, message }) => {
++    if (
++      !frame ||
++      contents.isDestroyed() ||
++      frame.detached ||
++      frame !== contents.mainFrame ||
++      extractOrigin(frame.url) !== trustedOrigin
++    )
++      return;
++
++    // Electron can report a same-process iframe as the main frame. Keep
++    // only the app document and its own bundled or dev-server scripts.
++    if (
++      sourceId !== frame.url &&
++      (extractOrigin(sourceId) !== trustedOrigin ||
++        !/\.(?:[cm]?js|bundle)$/i.test(new URL(sourceId).pathname))
++    )
++      return;
++
++    log.processMessage({
++      data: [message],
++      date: new Date(),
++      level: level === "warning" ? "warn" : level,
++      variables: { processType: "renderer" },
++    });
++  });
++}
+diff --git a/packages/desktop/src/main.ts b/packages/desktop/src/main.ts
+index 7927478..9bf9c59 100644
+--- a/packages/desktop/src/main.ts
++++ b/packages/desktop/src/main.ts
+@@ -4,8 +4,8 @@ protectConsoleStreams();
+ process.emitWarning = (() => {}) as typeof process.emitWarning;
+ 
+ import log from "electron-log/main";
++import { forwardAppConsole } from "./diagnostics/app-console.js";
+ log.transports.console.level = "info";
+-log.initialize({ spyRendererConsole: true });
+ 
+ import { inheritLoginShellEnv } from "./login-shell-env.js";
+ import { configureLinuxInputMethod } from "./features/linux-input-method.js";
+@@ -894,6 +894,7 @@ async function createWindow(
+     },
+   });
+   applyDesktopWindowChromeMode({ win: mainWindow, mode: DESKTOP_WINDOW_CHROME_MODE });
++  forwardAppConsole(mainWindow.webContents, APP_TRUSTED_ORIGIN);
+ 
+   const webContentsId = mainWindow.webContents.id;
+   ownedDesktopWindows.add(mainWindow);
