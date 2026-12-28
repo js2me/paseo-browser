@@ -66,7 +66,7 @@ export function NativeBrowserPanel({
   const retryFrame = useCallback(() => {}, []);
   const [connectionError, setConnectionError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
-  const error = actionError ?? connectionError;
+  const error = [...new Set([connectionError, actionError].filter(Boolean))].join("\n");
   const [urlDraft, setUrl] = useState<string | null>(null);
   const [recoveryUrl, setRecoveryUrl] = useState("");
   const [remembered, setRemembered] = useTabState(tab, nativeTabState, { url: "about:blank" });

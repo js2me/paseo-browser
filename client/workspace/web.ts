@@ -532,6 +532,7 @@ export async function isLocalNativeBrowserHost(serverId: string) {
 }
 
 export interface NativeGuestController {
+  readonly registrationError: string | null;
   openDevTools(): void;
   state(): import("../../shared/native/contracts").NativeState | null;
   capture(sequence: number): Promise<import("../../shared/native/contracts").NativeFrame | null>;
@@ -544,7 +545,6 @@ export function mountNativeGuest(
   node: unknown,
   { serverId, workspaceId }: NativeBrowserScope,
   browserId: string,
-  onError: (error: string) => void,
   initialUrl = "about:blank",
 ): NativeGuestController | null {
   const api = nativeDesktopBrowserApi();
@@ -562,7 +562,8 @@ export function mountNativeGuest(
     (globalThis as unknown as { document?: Anchor["ownerDocument"] }).document;
   if (!document) return null;
   const guest = document.createElement("webview");
-  guest.setAttribute("partition", api.profilePartition);
+  const partition = api.profilePartition;
+  guest.setAttribute("partition", partition);
   guest.setAttribute("blinkfeatures", "WebMCP,DeclarativeWebMCP");
   let url = /^https?:\/\//.test(initialUrl) ? initialUrl : "about:blank";
   guest.setAttribute("src", url);
@@ -573,6 +574,7 @@ export function mountNativeGuest(
   guest.style.height = "100%";
   guest.style.pointerEvents = "none";
   let ready = false;
+  let registrationError: string | null = null;
   let disposed = false;
   let generation = 0;
   let title = "";
@@ -630,18 +632,19 @@ export function mountNativeGuest(
   const register = async () => {
     try {
       await api.registerAttachedBrowser({
-        partition: api.profilePartition,
+        partition,
         serverId,
         browserId,
         workspaceId,
         webContentsId: guest.getWebContentsId(),
       });
       if (!disposed) {
+        registrationError = null;
         ready = true;
         void readHistory();
       }
     } catch (error) {
-      onError(String(error));
+      if (!disposed && !ready) registrationError = String(error).slice(0, 2048);
     }
   };
   guest.addEventListener("dom-ready", () => void register());
@@ -807,6 +810,7 @@ export function mountNativeGuest(
   };
   return {
     state,
+    get registrationError() { return registrationError; },
     openDevTools() {
       if (!ready || disposed) throw Error("Native browser is not ready");
       guest.openDevTools({ mode: "detach", activate: true });

@@ -236,10 +236,18 @@ export class NativeRelay {
           workspace.pending.delete(stale.command.id);
           stale.reject(Error("Switching tabs. The queued action was not sent."));
         }
-      } else if (operation !== "tabs.list" && (!input.state ||
-        (blockers.length && !canUnblock(next.command)))) {
-        skipped.push(next);
-        continue;
+      } else if (operation !== "tabs.list") {
+        // An unready guest reports registration failures. Capture errors on a ready tab are nonfatal.
+        if (!input.state && input.error) {
+          clearTimeout(next.timer);
+          workspace.pending.delete(next.command.id);
+          next.reject(Error(input.error));
+          continue;
+        }
+        if (!input.state || (blockers.length && !canUnblock(next.command))) {
+          skipped.push(next);
+          continue;
+        }
       }
       next.dispatched = true;
       next.browserId = input.state?.browserId;
@@ -301,7 +309,9 @@ export class NativeRelay {
     const workspace = this.workspace(workspaceId);
     if (operation === "status") {
       const error = stalledTab(workspace) ? UNCONFIRMED_TAB :
-        workspace.clientId && !workspace.state ? "Desktop is connected but the tab is not ready. Check shared_browser_tabs." : null;
+        workspace.clientId && !workspace.state
+          ? workspace.error ?? "Desktop is connected but the tab is not ready. Check shared_browser_tabs."
+          : null;
       return {
         state: workspace.state,
         connected: Boolean(workspace.clientId),

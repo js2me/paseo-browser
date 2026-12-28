@@ -5,7 +5,7 @@ vi.mock("../workspace/web", () => ({
   nativeDesktopBrowserApi: () => ({}),
   isLocalNativeBrowserHost: async (id: string) => id === "host",
   createNativeBrowserId: () => `guest-${guests.length}`,
-  mountNativeGuest: (_node: unknown, _workspace: string, id: string, _error: unknown, url: string) => {
+  mountNativeGuest: (_node: unknown, _workspace: string, id: string, url: string) => {
     const guest = {
       state: () => ({ browserId: id, url }),
       inputEnabled: vi.fn(), present: vi.fn(), dispose: vi.fn(), openDevTools: vi.fn(),

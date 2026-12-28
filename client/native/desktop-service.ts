@@ -166,10 +166,9 @@ export class NativeDesktopService {
     scope: NativeBrowserScope,
     node: unknown,
     url: string,
-    onError: (message: string) => void,
     id = createNativeBrowserId(),
   ) {
-    const guest = mountNativeGuest(node, scope, id, onError, url);
+    const guest = mountNativeGuest(node, scope, id, url);
     if (!guest) throw Error("Native Chromium requires the Paseo desktop application");
     return { id, guest };
   }
@@ -179,14 +178,7 @@ export class NativeDesktopService {
     }
     if (command.operation === "tabs.create") {
       if (desktop.guests.size >= 8) throw Error("Native browser tab limit reached");
-      const created = this.createGuest(
-        scope,
-        desktop.anchor,
-        String(command.input.url ?? "about:blank"),
-        (message) => {
-          desktop.snapshot.error = message;
-        },
-      );
+      const created = this.createGuest(scope, desktop.anchor, String(command.input.url ?? "about:blank"));
       desktop.guest.present(null);
       desktop.guests.set(created.id, created.guest);
       desktop.guest = created.guest;
@@ -203,9 +195,7 @@ export class NativeDesktopService {
     if (command.operation === "tabs.close") {
       const current = selectedTab(desktop);
       if (desktop.guests.size === 1) {
-        const created = this.createGuest(scope, desktop.anchor, "about:blank", (message) => {
-          desktop.snapshot.error = message;
-        });
+        const created = this.createGuest(scope, desktop.anchor, "about:blank");
         desktop.guests.set(created.id, created.guest);
       }
       desktop.guests.delete(current[0]);
@@ -240,19 +230,15 @@ export class NativeDesktopService {
         published = { ...snapshot };
         for (const listener of panels.keys()) listener({ ...snapshot });
       };
-      const onError = (error: string) => {
-        snapshot.error = error;
-        publish();
-      };
       const saved = this.savedWorkspaces.get(workspaceId);
       const restored = new Map<string, NativeGuestController>();
       try {
         for (const tab of saved?.tabs ?? []) {
-          const created = this.createGuest(scope, null, tab.url, onError, tab.id);
+          const created = this.createGuest(scope, null, tab.url, tab.id);
           restored.set(created.id, created.guest);
         }
         if (!restored.size) {
-          const created = this.createGuest(scope, null, initialUrl, onError);
+          const created = this.createGuest(scope, null, initialUrl);
           restored.set(created.id, created.guest);
         }
       } catch (error) {
@@ -301,6 +287,7 @@ export class NativeDesktopService {
           if (owned.stopped) return;
           const completed = results;
           results = [];
+          const error = guest.registrationError ?? captureError;
           let reply;
           try {
             reply = await this.client.rpc(nativeExchangeRpc, {
@@ -309,7 +296,7 @@ export class NativeDesktopService {
               state: snapshot.state,
               frame,
               results: completed,
-              error: captureError,
+              error,
             });
           } catch (error) {
             results = [...completed, ...results];
@@ -326,7 +313,7 @@ export class NativeDesktopService {
             return;
           }
           snapshot.controller = reply.controller;
-          snapshot.error = captureError;
+          snapshot.error = error;
           streaming = reply.streaming;
           const busy = owned.panels.size || streaming || reply.controller || reply.commands.length ||
             completed.length || [...owned.guests.values()].some((tab) => executing.has(tab));

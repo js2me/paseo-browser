@@ -20,6 +20,10 @@ Requires **Paseo 0.15.0+**, **Node.js 24+** and plugins enabled on the target da
 The catalog installs its reviewed commit. Direct Git installation with
 `paseo plugin add git:js2me/paseo-browser` follows the repository separately.
 
+If Paseo Desktop 0.19.2 stays on **Native Chromium · No page** with Paseo Browser 0.4.9,
+run `paseo plugin update paseo-browser`. Version 0.4.10 and later send the WebView's
+session partition when registering the tab. No daemon restart is needed.
+
 **Native rendering, desktop DevTools and mobile viewing work with standard Paseo Desktop.**
 Mobile viewing uses its built-in screenshot API on older Desktop builds.
 The built-in Desktop DevTools API adds faster capture and full CDP, including HttpOnly cookie management.
@@ -39,7 +43,7 @@ Keeping the daemon running after closing Desktop does not keep the browser windo
 
 Each workspace supports eight native tabs. People and agents work in the same browser without taking or releasing control. Agent and remote viewer commands run in order. The panel waits up to 15 seconds for Desktop to confirm an action. Unsent actions expire. If Desktop already received an action, check the page before trying again. The plugin never automatically retries dispatched mutations. Mobile taps target the desktop viewport. The text controls send input to the focused page field.
 
-`shared_browser_status` reports whether Desktop is connected. A connected Desktop can still have a stalled or unready tab. Use `shared_browser_tabs` to inspect the tab list even during a pause. Once a command has timed out, selecting or opening another tab lets work continue there. Skipped commands are cancelled to prevent input from reaching the wrong page. The original tab still waits for confirmation of the outstanding action.
+`shared_browser_status` reports whether Desktop is connected. If Desktop rejects a tab's registration, the panel, status and queued page commands report the cause. Use `shared_browser_tabs` to inspect the tab list even during a pause. Once a command has timed out, selecting or opening another tab lets work continue there. Skipped commands are cancelled to prevent input from reaching the wrong page. The original tab still waits for confirmation of the outstanding action.
 
 After one minute without an attached panel, remote viewers, a controller or browser commands, the workspace's native WebViews are destroyed to free Chromium memory. Reopening the panel or receiving a remote browser request restores its tab URLs and selected tab. Cookies and logins remain in the shared profile. Navigation history, unsaved forms and other in-page state are lost. URL snapshots are kept in memory for up to 128 inactive workspaces and cleared when the plugin stops. Addresses containing embedded credentials or common OAuth result parameters are excluded from restoration. If Desktop disconnects and returns with a blank tab, a connected viewer can press **Go** to reopen the previous address.
 

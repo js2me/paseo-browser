@@ -23,6 +23,29 @@ const paseo = { hosts: { list: async () => ({ self: { serverId: scope.serverId }
 
 afterEach(() => { vi.useRealTimers(); guests.length = 0; });
 
+it("keeps the selected guest's registration error in the panel and relay until recovery", async () => {
+  vi.useFakeTimers();
+  const rpc = vi.fn(async (_contract: unknown, _input: any) =>
+    ({ accepted: true, controller: null, streaming: false, commands: [] }));
+  const service = new NativeDesktopService({ paseo, rpc: rpc as any });
+  const listener = vi.fn();
+  service.attach(scope, panel, "about:blank", listener);
+  const guest = guests[0];
+  const ready = guest.state;
+  const error = "Invalid attached browser registration";
+  guest.state = () => null;
+  guest.registrationError = error;
+  await vi.advanceTimersByTimeAsync(450);
+  expect(listener.mock.lastCall![0]).toMatchObject({ state: null, error });
+  expect(rpc.mock.lastCall![1]).toMatchObject({ state: null, error });
+  guest.registrationError = null;
+  guest.state = ready;
+  await vi.advanceTimersByTimeAsync(150);
+  expect(listener.mock.lastCall![0]).toMatchObject({ state: ready(), error: null });
+  expect(rpc.mock.lastCall![1]).toMatchObject({ state: ready(), error: null });
+  service.dispose();
+});
+
 it("mirrors an already hosted workspace without creating a local guest", async () => {
   vi.useFakeTimers();
   const rpc = vi.fn(async () => ({ workspaceIds: ["workspace"], requestedWorkspaceIds: [] }));

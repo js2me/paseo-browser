@@ -44,7 +44,7 @@ async function fixture(bridge = true) {
     ownerDocument: { createElement: (kind: string) => kind === "canvas" ? canvas : guest,
       body: { appendChild: vi.fn() } },
     getBoundingClientRect: () => ({ left: 0, top: 0, width: 1600, height: 1000 }),
-  }, { serverId: "host", workspaceId: "workspace" }, "browser", vi.fn())!;
+  }, { serverId: "host", workspaceId: "workspace" }, "browser")!;
   listeners.get("did-navigate")!({ url: "https://example.com/" });
   listeners.get("dom-ready")!();
   await vi.advanceTimersByTimeAsync(0);

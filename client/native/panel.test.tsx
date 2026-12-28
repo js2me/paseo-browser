@@ -187,6 +187,21 @@ it("enables Go directly and keeps navigation errors visible during healthy polli
   expect(fixture.action).toHaveBeenCalledTimes(1);
 });
 
+it("shows a registration failure alongside a navigation error without repeating it", async () => {
+  const error = "Invalid attached browser registration";
+  fixture.watch.mockResolvedValue({ connected: true, state: null, frame: null, error });
+  await tick(66);
+  expect(alert()).toBe(error);
+  fixture.action.mockResolvedValueOnce({ result: null, error: "Navigation failed" });
+  address().onSubmitEditing();
+  await tick(66);
+  expect(alert()).toBe(error + "\nNavigation failed");
+  fixture.action.mockResolvedValueOnce({ result: null, error });
+  address().onSubmitEditing();
+  await tick(66);
+  expect(alert()).toBe(error);
+});
+
 it("keeps the requested address and displays a relay timeout without resending navigation", async () => {
   const url = "https://example.test/#photos";
   address().onChangeText(url); render();

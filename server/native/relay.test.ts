@@ -201,6 +201,36 @@ it("waits for the native guest to be ready before dispatching the first navigati
   expect(await pending).toEqual({ opened: true });
 });
 
+it("reports rejected registration to queued commands and status while keeping tab recovery available", async () => {
+  const relay = fixture();
+  const error = "Invalid attached browser registration";
+  const opening = relay.command("workspace", "agent", "open", { url: state.url });
+  const tabs = relay.command("workspace", "agent", "tabs.list");
+  const reply = relay.exchange({
+    clientId: desktop, workspaceId: "workspace", state: null, frame: null, results: [], error,
+  });
+  expect(reply.commands.map(command => command.operation)).toEqual(["tabs.list"]);
+  await expect(opening).rejects.toThrow(error);
+  expect(await relay.command("workspace", "agent", "status")).toMatchObject({
+    connected: true, state: null, error,
+  });
+  expect(relay.watch("workspace", phone, 0).error).toBe(error);
+  expect(exchange(relay, [{ id: reply.commands[0].id, result: { tabs: [] } }]).commands).toEqual([]);
+  await tabs;
+  expect(await relay.command("workspace", "agent", "status")).not.toHaveProperty("error");
+});
+
+it("still sends commands to a registered tab when frame capture fails", async () => {
+  const relay = fixture();
+  const opening = relay.command("workspace", "agent", "open", { url: state.url });
+  const reply = relay.exchange({
+    clientId: desktop, workspaceId: "workspace", state, frame: null, results: [], error: "Capture failed",
+  });
+  expect(reply.commands[0].operation).toBe("open");
+  exchange(relay, [{ id: reply.commands[0].id, result: state }]);
+  expect(await opening).toEqual(state);
+});
+
 it("lets agents inspect and leave a tab which never became ready", async () => {
   const relay = fixture();
   const waiting = (results: Array<{ id: string; result: unknown }> = []) => relay.exchange({
